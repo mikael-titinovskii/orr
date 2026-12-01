@@ -13,8 +13,7 @@ a terminal dashboard without recording prompts or API keys.
 
 ## Quick start
 
-Install from the public repository (Git is required, plus Go 1.23+ or Docker
-with Buildx):
+Clone the repository (Git is required, plus Go 1.23+ or Docker with Buildx):
 
 ```sh
 git clone https://github.com/mikael-titinovskii/orr.git
@@ -116,7 +115,7 @@ orr providers moonshotai/kimi-k3 --env ./local.env --prefer-env-file
 
 ## Upgrading
 
-Two behaviours changed for installations that never set the variables behind
+Three behaviours changed for installations that never set the variables behind
 them.
 
 - **Loop recovery is on.** `ORR_LOOP_DETECTION` defaults to `recover`, so a
@@ -130,17 +129,36 @@ them.
 - **A single rate limit moves the pin.** `ORR_429_FAILOVER_THRESHOLD` defaults to
   `1`, so an automatic pin moves to another provider on the first
   provider-attributed 429 instead of passing that 429 on to the client.
+- **Reasoning is no longer withheld.** `ORR_GUARDRAILS_STREAM` defaults to
+  `pass`, so a guarded stream forwards the model's thinking as it arrives and
+  holds only the answer for the output check. A refused answer ends the stream
+  instead of answering with a clean `502`, and a long thought no longer trips
+  the old 1 MiB pre-answer limit and fails the request.
 
-To restore the previous behaviour, set both:
+To restore the previous behaviour, set all three:
 
 ```dotenv
 ORR_LOOP_DETECTION=off
 ORR_429_FAILOVER_THRESHOLD=2
+ORR_GUARDRAILS_STREAM=hold
 ```
 
 `observe` is the quieter middle ground for loop detection: the output is
 untouched and no extra request is made, and the request log still marks the
 responses that would have been cut.
+
+Guarded streaming responses hold the answer or a tool call until the output gate
+passes it, so no answer is forwarded before the check. With `pass` the model's
+reasoning is forwarded while that wait happens; with `hold` nothing is, so a
+refusal stays a clean error and a stream that reaches 1 MiB of pre-answer bytes
+fails instead of being passed through.
+
+The same upgrade makes the guardrails policy managed. The shipped default is
+authoritative: if the installed `config.yml` differs in any way, the next
+`orr upgrade` or `orr serve` replaces it with the shipped policy. There is no
+`.new` merge step, no migration marker, and no operator-policy merge path for
+this setting. This is what guarantees that existing installations receive the
+relaxed coding policy without another action.
 
 `orr upgrade` also installs the required guardrails sidecar for an installation
 that predates it. That first upgrade downloads the Python dependencies and fails
@@ -201,7 +219,7 @@ The `Order` field in the routing pane names the active column, the column's own
 name is highlighted in the table, and each press of `o` moves to the next column
 before returning to `Default`. `$Mon` and the price columns sort cheapest
 first, `Tp`/`mTp`, `GPQA`, and
-`Tau` fastest or highest first, latencies lowest first, and the error columns
+`Fuzz` fastest or highest first, latencies lowest first, and the error columns
 cleanest first; a provider with a blank cell for the active column sorts below
 every provider that reports one.
 
@@ -242,24 +260,41 @@ provider at the same day the `Prediction` line uses, for the same 20-working-day
 month, so it is the projection's `20d` figure shown every provider at once. It
 is colored on the same cheapest-green→priciest-red scale as the price columns.
 
-The provider table includes OpenRouter's published `GPQA` Diamond and `Tau`
-Airline benchmark scores, plus `Tool` and `Json` error rates. Benchmark
-scores use OpenRouter's rolling 32-day window; error rates match the website's
-one-week average of available daily percentages. `mApi` and `mTool`
-continue to show errors observed by this proxy.
+The provider table includes OpenRouter's published `GPQA` and `Fuzz` benchmark
+scores, plus `Tool` and `Json` error rates. `Fuzz` is OpenRouter's tool-call
+schema fuzz score: how often a model's tool calls still validate when the tool
+schemas are deliberately awkward. The columns follow each benchmark's family,
+so OpenRouter's renamed variants still fill them, and a missing value stays
+blank. Benchmark scores use OpenRouter's rolling 32-day window; error rates
+match the website's one-week average of available daily percentages. `mApi` and
+`mTool` continue to show errors observed by this proxy.
 The legend above the table identifies token rates, first-token latency in milliseconds, OpenRouter benchmarks, and
 weekly average OpenRouter tool/JSON error rates, and measured API/tool error rates.
 `Tp` (throughput) and `Lat` show OpenRouter's published throughput and
-latency; `mTp` and `mLat` show measurements from this proxy. Latency is
-time to first token in both cases, matching OpenRouter's definition.
-The columns after `mLat` are `GPQA`, `Tau`, `Tool`, `Json`, `mApi`, and
-`mTool`. `GPQA` and `Tau` percentages are colored on the
+latency; `mTp` and `mLat` show measurements from this proxy's client traffic.
+Internal benchmark pings are excluded from those two columns: they are tiny
+fixed probes, and their near-zero generation window would otherwise inflate
+`mTp`. Latency is time to first token in both cases, matching OpenRouter's
+definition: the measured clock starts at the first non-comment upstream frame,
+so the guardrail gate holding a response prefix — or a thinking model's
+reasoning phase — is not reported as provider latency, and throughput divides
+the whole generation over the window it was generated in.
+The columns after `mLat` are `GPQA`, `Fuzz`, `Tool`, `Json`, `mApi`, and
+`mTool`. `GPQA` and `Fuzz` percentages are colored on the
 same red–green–teal scale as throughput: higher scores are better, relative to
 the listed providers for that model. The provider table shows the cache-read
 price in `Cache`; cache-hit percentages are shown in the request log.
 The request log's own columns are `In`, `Uncached`, and `Out` for input,
 uncached-input, and output tokens, `CR` and `CW` for cache reads and writes,
-and `C%` for the cached share of the input. `Chk` and `Mod` split the time the
+and `C%` for the cached share of the input. `Guard` reports what the guardrails
+decided for the request and stays blank when nothing was decided against it:
+`blk` for a refusal, `obs` for a verdict recorded while the response reached the
+client unchanged, `n/a` for a check that could not answer, and `skip` for a check
+an open `orr guardrails allow` window waived. What follows is the rail and the
+surface it read — `out:hf`, `in:inject`, `tool:result` — with the classifier's own
+score when it produced the verdict, so `blk out:hf .97` is the classifier blocking
+the answer at 0.97. A check that passed writes nothing, so a blank cell means no
+verdict, not a pass. `Chk` and `Mod` split the time the
 guardrail checks cost the request: `Mod` is Prompt Guard's own share, measured
 inside the sidecar and returned with the check, and `Chk` is everything else the
 request waited for — the rule rails, the round trip, and any time a check spent
@@ -273,7 +308,8 @@ continuation was spliced over the cut. The mark says the response repeated; the
 suffix says what `orr` did about it.
 Every other column of the request log carries a subtle background shade so
 values stay distinguishable across the table's full width; failed requests keep
-the error red across the whole row.
+the error red across the whole row, and an observe verdict on a delivered answer
+keeps the warning yellow.
 The table scrolls with provider selection to keep the selected provider's
 metrics visible within the pane.
 `mApi`, `mTool`, `Tool`, and `Json` use pale red for the lowest nonzero rates, increasing
@@ -433,9 +469,10 @@ it has been toggled it is not written to the database at all, so the variable
 keeps working on installs that never press the key. On a fresh state degradation
 recovery starts on.
 
-GPQA, Tau, tool-call success, and JSON success contribute equally to quality.
-GPQA and Tau are fractions; success is one minus the published error percentage
-divided by 100. Missing or invalid metrics contribute a neutral 0.5. Their
+GPQA, the tool-call schema fuzz score, tool-call success, and JSON success
+contribute equally to quality. GPQA and the fuzz score are fractions; success is
+one minus the published error percentage divided by 100. Missing or invalid
+metrics contribute a neutral 0.5. Their
 average, `quality`, adjusts the score as
 `cost * duration * (1.25 - 0.5 * quality)`, bounded to a 25% discount or penalty
 on the cost-speed score. With all quality data missing, the multiplier is 1.
@@ -713,6 +750,19 @@ output is untouched and no extra request is made.
 sidecar. It is not linked into the binary — it runs as a supervised Python
 process on loopback — so the Go build stays CGO-free and cross-platform.
 
+The supervisor identifies its own child instead of trusting the port. Each
+child gets a token, `serve.py` reports it on `GET /orr/identity`, and a health
+answer without the matching token is not treated as the child being up: NeMo's
+own `/healthz` is answered by any sidecar, including one an earlier `orr` left
+running. If such a leftover still holds the port, it is stopped before the new
+child starts, and its `serve.py` and policy are replaced by this build's. A
+sidecar too old to identify itself — an earlier `orr` left it running — is used
+with a warning rather than stopped, since `orr` does not stop a process it
+cannot identify and refusing to start would turn that stale process into an
+outage; stopping that `serve.py` lets the next start use this build's own. A
+listener that is not a sidecar at all
+is reported as a port conflict, and the message names the port to free.
+
 Installation is automatic. `orr serve` creates the Python environment on first
 run, installs the pinned dependencies, and refuses to start if either step
 fails. The installers do the same at install time, and `orr upgrade` does it for
@@ -720,7 +770,7 @@ an existing installation. The only prerequisite is Python 3.11–3.13; on
 Debian/Ubuntu also install `python3-venv`.
 
 ```sh
-orr guardrails status           # installation, mode, endpoint, policy path
+orr guardrails status           # installation, mode, action, stream mode, endpoint, policy path
 orr guardrails status --full    # also print the whole text each verdict judged
 orr guardrails config           # print the active policy
 orr guardrails allow 30m        # record blocked verdicts instead of refusing for 30m
@@ -732,8 +782,10 @@ orr guardrails install --python /usr/bin/python3.12
 window on the running proxy in which a blocked verdict is recorded and the
 request still goes through. The default is five minutes and any window from
 `1m` to `1h` is accepted. It lives in the proxy's memory, so a restart closes
-it, and it waives verdicts only — a sidecar that cannot answer still fails the
-request with `503`, and the log line names the reason the check failed.
+it. The window also covers a response the output gate gave up on before its
+answer started, which is recorded as `check skipped` and forwarded. It does not
+cover a sidecar that cannot answer: that still fails the request with `503`, and
+the log line names the reason the check failed.
 `orr guardrails status` keeps listing verdicts while the window is open, which
 shows what the rails would have refused.
 
@@ -742,8 +794,9 @@ regex rules for tool-call and output hazards, JSON-schema tool-call validation,
 and secret patterns on `read_file` and `run_command` results. A check never
 calls an upstream API. It lives
 at the `policy` path reported by `orr guardrails status` (by default the
-platform data directory, under `guardrails/configs/orr/config.yml`); edit it in
-place. `--force` is the only thing that overwrites an edited policy.
+platform data directory, under `guardrails/configs/orr/config.yml`) as a managed
+file: local edits are replaced with the shipped policy on the next
+`orr upgrade` or `orr serve`.
 
 ### Prompt Guard classifier
 
@@ -764,7 +817,7 @@ load before the health check can pass, which measured about a third faster per
 window with no verdict changing on a sample of attacks, attack discussions and
 benign prompts. It is fast but not constant: about 20 ms for a short message on
 a laptop CPU, roughly proportional to the text after that — a 1 KiB input takes
-about 40 ms, and the 8 KiB response prefix about 300 ms. Batching those windows
+about 40 ms, and the 20 KiB response prefix about 0.8 s. Batching those windows
 was measured and does not help at this length, where compute rather than call
 overhead dominates. The request log's `Mod` column shows the real figure for each
 request, and `Chk` the rest of its check time. It sees the last user message,
@@ -772,15 +825,15 @@ the answer's prose, and the trailing tool results. NeMo has no model-backed
 flow for the tool-result surface, so `orr` appends that output to the check as
 a user turn and runs the input rails over it; the block then names
 `hf classifier check input` while the request log still records the
-`tool_result` phase. The appended text is bounded at 8 KiB, the same bound as a
-stored verdict sample: a large read is judged on its first 8 KiB, while the
+`tool_result` phase. The appended text is bounded at 20 KiB, the same bound as
+the classifier's window: a large read is judged on its first 20 KiB, while the
 `read_file` and `run_command` secret rails still see the whole result.
 
-The classifier reads at most 8 KiB of any text it judges — the first and last
-4 KiB — because NeMo windows a text of any length without truncation and the
+The classifier reads at most 20 KiB of any text it judges — the first and last
+10 KiB — because NeMo windows a text of any length without truncation and the
 sidecar runs one rails worker. A 120 KB message measured 6.6 s of classification
 here, which holds every check behind it past the proxy's 2 s budget and fails
-them all with `503`; 8 KiB costs about 0.3 s. The tail is included because the
+them all with `503`; 20 KiB costs about 0.8 s. The tail is included because the
 message's author controls the padding, and the deterministic rails are separate
 flows that still read the whole text. A check that was cut says so in the log.
 Understand what it cannot do before relying on it: it keys on attack *phrasing*,
@@ -816,14 +869,10 @@ text it judged: replay the sample before changing anything, since a block that
 cannot be reproduced cannot be argued with.
 
 No threshold separates those first three from each other, so raising it would
-only lower recall. If that blocks work you need, remove one rail from the
-policy rather than lowering the threshold: drop
-`- hf classifier check input $classifier=prompt_guard` to keep the classifier
-on answers only, or the `output` line to keep it on prompts only. Because tool
-output rides the input rails, dropping the `input` line also stops the
-classifier seeing tool results; the deterministic rails keep running. Deleting
-the `hf_classifier` block turns the model off entirely. Reinstalling does not
-bring an edit back — an edited policy always survives an update.
+only lower recall. The policy is managed, so a local rail edit is replaced on
+the next serve or upgrade and is not a supported way to narrow the classifier.
+Use `ORR_GUARDRAILS_ACTION=observe` to record verdicts without refusing while
+that policy is in force.
 
 
 Checks read prose, not code. Fenced blocks and inline spans are removed from
@@ -852,12 +901,20 @@ written for chatbot input, and they fire on ordinary answers of a coding model
 injection, `import os` is code execution).
 
 Updates follow the binary. `orr upgrade` — or the next `orr serve` — refreshes
-the installed requirements, the runner, and an **untouched** policy. An edited
-policy is never overwritten: when the shipped default changes, the new one is
-written beside it as `config.yml.new` and the log names that file.
-`orr guardrails status` reports whether the policy is `default`, `edited`, or
-`default, update available`, whether the dependencies are `current` or
-`pending`, and the recent verdicts the running instance recorded: date and time,
+the installed requirements, the runner, and the guardrails policy. The policy is
+managed: any local difference is replaced with the shipped default, so existing
+and fresh installations converge on the same rails. There is no
+`config.yml.new`, backup, or merge step for policy edits. An old
+`config.yml.pre-coding-tool-rails.bak` left by a previous build is ignored and
+may be deleted. The shipped policy retains the catastrophic disk/system patterns
+and all secret-scanning tool-result patterns.
+
+`orr guardrails status` reports whether the active policy is `default`, `edited`,
+or `default, update available`. Under the managed policy, `edited` is transient:
+the next serve or upgrade replaces it. `default, update available` means this
+binary's shipped default has not been applied yet. It also reports whether the
+dependencies are `current` or `pending`, and the recent verdicts the running
+instance recorded: date and time,
 phase (`input`, `tool_result`, or `output`), rail, model, provider, the request's
 status, whether it was blocked or only observed, and the classifier's own label
 and score when the model judged the text. The list opens with how many verdicts
@@ -872,6 +929,7 @@ function. The same list is served by `GET /api/v1/guardrails`.
 | --- | --- | --- |
 | `ORR_GUARDRAILS` | `on` | Required sidecar. `off` disables it for development only. |
 | `ORR_GUARDRAILS_ACTION` | `block` | `off` skips checks, `observe` records verdicts and forwards unchanged, `block` refuses the request. |
+| `ORR_GUARDRAILS_STREAM` | `pass` | How a streamed answer meets the output check. `pass` forwards the reasoning as it arrives and withholds only the answer, so a refusal ends the stream; `hold` withholds everything until the answer passes, so a refusal is a clean error. |
 | `ORR_GUARDRAILS_PORT` | `8765` | Loopback port the sidecar listens on. |
 | `ORR_GUARDRAILS_URL` | | External sidecar endpoint. When set, `orr` supervises nothing and only requires this endpoint to pass its health check. |
 | `ORR_GUARDRAILS_HOME` | platform data directory | Installation directory. |
@@ -879,18 +937,37 @@ function. The same list is served by `GET /api/v1/guardrails`.
 
 Inbound checks run on the last user message and on the trailing tool results.
 Tool output has no model-backed flow of its own, so it is sent with the
-input rails as a user turn, bounded to 8 KiB; the tool-result rails run on the
+input rails as a user turn, bounded to 20 KiB; the tool-result rails run on the
 same check for call/result linkage and, for `read_file` and `run_command`,
-secret patterns over the whole result. Response checks run before the answer
-reaches the client: a
-non-streaming body in full (up to 8 MiB), and a streamed response on the prefix
-that follows its first bytes and arrives within 1.5 seconds, at most 8 KiB —
-checking a whole stream would stop it being a stream. A returned tool call is
-checked on its arguments by the `tool_call` rails. A blocked request answers
+secret patterns over the whole result. Tool output is normalised to text before
+it reaches the sidecar: clients send a result as a string, a list of content
+blocks, an object, or null, while the check API accepts only a string or text
+parts. Text blocks are joined, an image or another non-text part is named
+(`[image]`), and the result is judged as text — so a session that reads a
+screenshot is checked instead of refused with an unavailable-check `503`. A
+result is paired with the call it answers by position; one that cannot be tied
+to a call — no id, an unknown id, or a second result for a call already
+answered — keeps the input rails and skips the linkage ones, because NeMo
+answers such a result with a block rather than a pass. The API rejects a missing
+id, and inventing one makes the same validator refuse an ordinary request. Response checks gate the answer, never the reasoning: a non-streaming body is read in full (up to 8 MiB), and a streamed response is passed through as it arrives — every frame before the answer, including reasoning, structured details, and encrypted signatures, reaches the client immediately, and only the answer prefix is held for the check: the bytes from the first answer text or returned tool call up to 20 KiB or 1.5 seconds. A reasoning-only stream that ends has no answer to check. Because the thinking is already on the wire when the check runs, a refused answer ends the stream there instead of answering with an HTTP error; the verdict, its rail, and its sample still reach the request log and `orr guardrails status`. This is the default (`ORR_GUARDRAILS_STREAM=pass`).
+
+`ORR_GUARDRAILS_STREAM=hold` withholds the whole response until the answer or a tool call starts and passes the check, so a refusal is a clean `502` (or `503` for an unavailable check) and nothing reaches the client. The cost is that a thinking-first response's reasoning is not displayed live — first-byte latency includes the reasoning phase and the check — and that a stream reaching 1 MiB of pre-answer bytes makes the gate fail. That bound counts wire bytes, and a reasoning model repeats its thinking in structured details and encrypted signatures, so a tighter one refused ordinary thinking. At the limit `block` answers `503` and names the unavailable check, `observe` records it and forwards unchanged, and an open `orr guardrails allow` window waives the refusal and records the skipped check.
+
+Response checks judge the answer, not the model's thinking: `content` for Chat
+Completions, the text blocks of an Anthropic message, `output_text` deltas for
+the Responses API. The classifier keys on phrasing and reads ordinary
+deliberation as an injected instruction set — `The log shows errors about a
+file` measured 0.989 malicious here — so judging the thinking buys a false `502`
+on many answers. A returned tool call is checked on its arguments by the
+`tool_call` rails. A blocked request answers
 `403`, a blocked response
 `502`, both with `{"error":{"code":"guardrail_blocked",…}}`, and either is
-marked in the request log with a yellow `⊘ GUARD BLOCKED`; `observe` keeps the
-normal response and only marks it. A request body the gate cannot normalise is
+reported in the request log's `Guard` column as `blk`, with the rail and the
+surface that refused it; `observe` keeps the normal response and marks the row
+`obs`. A check that could not answer is `n/a` and a check an open
+`orr guardrails allow` window waived is `skip`; neither is a verdict against the
+answer, which is why they stay distinguishable from a block. A request body the
+gate cannot normalise is
 refused in `block` mode rather than checked as if the unreadable part were
 absent.
 

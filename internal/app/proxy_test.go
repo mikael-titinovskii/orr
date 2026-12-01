@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -832,14 +833,17 @@ func TestProxyMeasuresTTFTDurationAndThroughputAtStreamBoundaries(t *testing.T) 
 	p.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
 			Body: &timedChunksBody{
 				now: &current,
 				chunks: [][]byte{
+					// A keep-alive comment is not a token: the time to first token
+					// is the data frame that follows it.
+					[]byte(": OPENROUTER PROCESSING\n\n"),
 					[]byte("data: {\"model\":\"author/model\",\"provider\":\"preferred\"}\n\n"),
 					[]byte("data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":100,\"cost\":0.25}}\n\ndata: [DONE]\n\n"),
 				},
-				advances: []time.Duration{200 * time.Millisecond, 800 * time.Millisecond},
+				advances: []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 800 * time.Millisecond},
 			},
 		}, nil
 	})
@@ -857,6 +861,148 @@ func TestProxyMeasuresTTFTDurationAndThroughputAtStreamBoundaries(t *testing.T) 
 	}
 	if got := record.tokensPerSecond(); got != 125 {
 		t.Fatalf("stream tokens/s = %v, want 125", got)
+	}
+}
+
+func TestFirstTokenClockSkipsStreamComments(t *testing.T) {
+	now := time.Duration(0)
+	clock := newFirstTokenClock(true, func() time.Duration { return now })
+	now = 50 * time.Millisecond
+	clock.observe([]byte(": OPENROUTER PROCESSING\n\n"))
+	if _, ok := clock.first(); ok {
+		t.Fatal("a keep-alive comment must not count as a token")
+	}
+	now = 250 * time.Millisecond
+	clock.observe([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+	if got, ok := clock.first(); !ok || got != 250*time.Millisecond {
+		t.Fatalf("first token = %v marked %v, want 250ms", got, ok)
+	}
+	now = 900 * time.Millisecond
+	clock.observe([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"again\"}}]}\n\n"))
+	if got, _ := clock.first(); got != 250*time.Millisecond {
+		t.Fatalf("first token moved to %v after a later frame", got)
+	}
+}
+
+func TestFirstTokenClockHandlesSplitCommentsAndNonStreams(t *testing.T) {
+	now := time.Duration(0)
+	clock := newFirstTokenClock(true, func() time.Duration { return now })
+	now = 40 * time.Millisecond
+	clock.observe([]byte(": OPENROUTER PRO"))
+	now = 80 * time.Millisecond
+	clock.observe([]byte("CESSING\n\ndata: {\"choices\""))
+	if got, ok := clock.first(); !ok || got != 80*time.Millisecond {
+		t.Fatalf("first token = %v marked %v, want the frame that ended the comment", got, ok)
+	}
+
+	// A non-streaming body has no frames: its first byte is the response.
+	now = 0
+	plain := newFirstTokenClock(false, func() time.Duration { return now })
+	now = 120 * time.Millisecond
+	plain.observe([]byte("{"))
+	if got, ok := plain.first(); !ok || got != 120*time.Millisecond {
+		t.Fatalf("non-stream first token = %v marked %v, want 120ms", got, ok)
+	}
+}
+
+// lockedClock lets the priming goroutine advance test time while the proxy
+// reads it from another goroutine.
+type lockedClock struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func (c *lockedClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
+}
+
+func (c *lockedClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.at = c.at.Add(d)
+}
+
+// advancingChunksBody delivers one scripted chunk per read and moves the test
+// clock forward before returning it.
+type advancingChunksBody struct {
+	clock    *lockedClock
+	chunks   [][]byte
+	advances []time.Duration
+	index    int
+}
+
+func (b *advancingChunksBody) Read(p []byte) (int, error) {
+	if b.index < len(b.advances) {
+		b.clock.advance(b.advances[b.index])
+	}
+	if b.index >= len(b.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.chunks[b.index])
+	b.index++
+	return n, nil
+}
+
+func (*advancingChunksBody) Close() error { return nil }
+
+func TestProxyMeasuresFirstTokenBehindTheGuardGate(t *testing.T) {
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	old := guardResponsePrimeBudget
+	guardResponsePrimeBudget = 10 * time.Millisecond
+	defer func() { guardResponsePrimeBudget = old }()
+
+	const model = "author/model"
+	start := time.Date(2026, time.September, 3, 12, 0, 0, 0, time.Local)
+	clock := &lockedClock{at: start}
+	cfg := testConfig("https://upstream.test/api/v1")
+	cfg.Guardrails = guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}
+	cfg.Models = map[string]providerConfig{model: {
+		Order:     []string{"preferred"},
+		UpdatedAt: start,
+	}}
+	p, err := newProxy(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.setClock(clock.now)
+	p.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body: &advancingChunksBody{
+				clock: clock,
+				chunks: [][]byte{
+					[]byte(": OPENROUTER PROCESSING\n\n"),
+					[]byte("data: {\"model\":\"author/model\",\"provider\":\"preferred\",\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"thinking\"}}]}\n\n"),
+					[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":100,\"cost\":0.25}}\n\ndata: [DONE]\n\n"),
+				},
+				advances: []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 1000 * time.Millisecond},
+			},
+		}, nil
+	})
+	req, _ := http.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions",
+		strings.NewReader(`{"model":"author/model","messages":[]}`))
+	record, err := p.forward(newMemoryResponseWriter(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The comment is skipped and the reasoning frame at +200ms is the first
+	// token. Reading at the client boundary would have stamped the gate's
+	// release instead, after the whole stream had been buffered.
+	if record.TTFT != 200*time.Millisecond {
+		t.Fatalf("ttft = %v, want 200ms at the first reasoning frame", record.TTFT)
+	}
+	if record.Duration != 1200*time.Millisecond {
+		t.Fatalf("duration = %v, want 1200ms", record.Duration)
+	}
+	if got := record.tokensPerSecond(); got != 100 {
+		t.Fatalf("stream tokens/s = %v, want 100 over the full generation window", got)
 	}
 }
 

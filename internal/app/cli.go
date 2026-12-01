@@ -189,8 +189,9 @@ func newGuardrailsAllowCommand(output io.Writer) *cobra.Command {
 		Short: "record blocked verdicts instead of refusing for a while",
 		Long: "Open a window on the running proxy in which a blocked verdict is recorded but\n" +
 			"does not refuse the request. It lasts 5 minutes by default and must be between\n" +
-			"1m and 1h. The window lives in the proxy's memory, so a restart closes it, and\n" +
-			"a sidecar that cannot answer still fails the request.",
+			"1m and 1h. The window lives in the proxy's memory, so a restart closes it. It\n" +
+			"also waives a response the output gate gave up waiting for an answer in, but\n" +
+			"not a sidecar that cannot answer.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			span := guardrailAllowDefault

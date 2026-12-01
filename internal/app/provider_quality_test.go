@@ -24,7 +24,7 @@ func TestQualityAdjustsAutomaticSelection(t *testing.T) {
 		quality providerQuality
 	}{
 		{"gpqa", providerQuality{GPQA: floatPtr(1)}},
-		{"tau", providerQuality{Tau: floatPtr(1)}},
+		{"fuzz", providerQuality{Fuzz: floatPtr(1)}},
 		{"tool", providerQuality{ToolError: floatPtr(0)}},
 		{"json", providerQuality{StructuredError: floatPtr(0)}},
 	} {
@@ -79,7 +79,7 @@ func TestQualityCannotOverrideLatencyTier(t *testing.T) {
 		meta[result.provider] = endpointMeta{Pricing: testPricing(1, 4, .1)}
 	}
 	meta["slow"] = endpointMeta{Pricing: testPricing(.01, .04, .001)}
-	qualities := map[string]providerQuality{"slow": {GPQA: floatPtr(1), Tau: floatPtr(1), ToolError: floatPtr(0), StructuredError: floatPtr(0)}}
+	qualities := map[string]providerQuality{"slow": {GPQA: floatPtr(1), Fuzz: floatPtr(1), ToolError: floatPtr(0), StructuredError: floatPtr(0)}}
 	deals := rankProviderDeals(results, benchmarkReferenceProfile, meta, map[string]int{"a": 0, "b": 1, "slow": 2}, "", qualities, defaultBenchmarkTimeWeight)
 	if deals[0].result.provider == "slow" || deals[2].viable {
 		t.Fatal("quality bypassed latency ceiling")
@@ -115,9 +115,9 @@ func TestQualityAdjustmentBoundsAndMissingData(t *testing.T) {
 		want    float64
 	}{
 		{"missing", providerQuality{}, 1},
-		{"invalid", providerQuality{GPQA: floatPtr(math.NaN()), Tau: floatPtr(2), ToolError: floatPtr(-1), StructuredError: floatPtr(math.Inf(1))}, 1},
-		{"best", providerQuality{GPQA: floatPtr(1), Tau: floatPtr(1), ToolError: floatPtr(0), StructuredError: floatPtr(0)}, .75},
-		{"worst", providerQuality{GPQA: floatPtr(0), Tau: floatPtr(0), ToolError: floatPtr(100), StructuredError: floatPtr(100)}, 1.25},
+		{"invalid", providerQuality{GPQA: floatPtr(math.NaN()), Fuzz: floatPtr(2), ToolError: floatPtr(-1), StructuredError: floatPtr(math.Inf(1))}, 1},
+		{"best", providerQuality{GPQA: floatPtr(1), Fuzz: floatPtr(1), ToolError: floatPtr(0), StructuredError: floatPtr(0)}, .75},
+		{"worst", providerQuality{GPQA: floatPtr(0), Fuzz: floatPtr(0), ToolError: floatPtr(100), StructuredError: floatPtr(100)}, 1.25},
 		{"percentage units", providerQuality{ToolError: floatPtr(1)}, .93875},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,7 +147,7 @@ func TestHeadlessBenchmarksFetchAndCacheQuality(t *testing.T) {
 		case "/api/frontend/v1/stats/endpoint":
 			return response(200, `{"data":[{"id":"a","provider_slug":"a","model_variant_slug":"author/model"}]}`), nil
 		case "/api/frontend/v1/stats/benchmark-scores":
-			return response(200, `{"data":{"scores":[{"endpoint_id":"a","benchmark_type":"gpqa_diamond","score":0.9}]}}`), nil
+			return response(200, `{"data":{"scores":[{"endpoint_id":"a","benchmark_type":"gpqa_diamond_unsat","score":0.9}]}}`), nil
 		default:
 			return response(200, `{"data":[{"y":{"a":0}}]}`), nil
 		}
@@ -199,8 +199,8 @@ func TestProviderQualityMatchesExactEndpointsAndPreservesMissingValues(t *testin
 	}
 	scores := []qualityBenchmark{
 		{EndpointID: "fp8", Type: "gpqa_diamond", Score: floatPtr(.901)},
-		{EndpointID: "fp4", Type: "gpqa_diamond", Score: floatPtr(.892)},
-		{EndpointID: "fp4", Type: "tau_bench_verified_airline", Score: floatPtr(.76)},
+		{EndpointID: "fp4", Type: "gpqa_diamond_unsat", Score: floatPtr(.892)},
+		{EndpointID: "fp4", Type: "toolcall_schema_fuzz", Score: floatPtr(.76)},
 		{Type: "gpqa_diamond", Score: floatPtr(.99)}, // Unpinned baseline.
 		{EndpointID: "fp8", Type: "unknown", Score: floatPtr(.01)},
 	}
@@ -210,7 +210,7 @@ func TestProviderQualityMatchesExactEndpointsAndPreservesMissingValues(t *testin
 		{Values: map[string]*float64{"fp8": floatPtr(math.NaN())}},
 	}
 	quality := mergeProviderQuality(model, endpoints, scores, tools, nil)
-	if len(quality) != 2 || quality["provider/fp8"].Tau != nil || quality["provider/fp4"].StructuredError != nil {
+	if len(quality) != 2 || quality["provider/fp8"].Fuzz != nil || quality["provider/fp4"].StructuredError != nil || quality["provider/fp4"].Fuzz == nil || *quality["provider/fp4"].Fuzz != .76 {
 		t.Fatalf("wrong scope or missing-data handling: %+v", quality)
 	}
 	if *quality["provider/fp8"].GPQA != .901 || *quality["provider/fp4"].GPQA != .892 || *quality["provider/fp8"].ToolError != .02 {
@@ -253,7 +253,7 @@ func TestFetchProviderQualityUsesCanonicalModelAndParallelChartRequests(t *testi
 			}
 			switch r.URL.Path {
 			case "/api/frontend/v1/stats/benchmark-scores":
-				fmt.Fprint(w, `{"data":{"scores":[{"endpoint_id":"endpoint","benchmark_type":"tau_bench_verified_airline","score":0.762}]}}`)
+				fmt.Fprint(w, `{"data":{"scores":[{"endpoint_id":"endpoint","benchmark_type":"toolcall_schema_fuzz","score":0.762}]}}`)
 			case "/api/frontend/v1/stats/tool-call-error-rate":
 				if r.URL.Query().Get("timeRange") != "1w" {
 					t.Error("wrong chart window")
@@ -274,7 +274,7 @@ func TestFetchProviderQualityUsesCanonicalModelAndParallelChartRequests(t *testi
 		t.Fatal(err)
 	}
 	value := quality["provider/fp8"]
-	if value.Tau == nil || *value.Tau != .762 || value.ToolError == nil || *value.ToolError != .02 || value.StructuredError != nil {
+	if value.Fuzz == nil || *value.Fuzz != .762 || value.ToolError == nil || *value.ToolError != .02 || value.StructuredError != nil {
 		t.Fatalf("partial metrics or percentage units wrong: %+v", value)
 	}
 }
@@ -354,11 +354,11 @@ func TestProviderTableShowsOpenRouterQualityAtDifferentWidths(t *testing.T) {
 	dashboard := newDashboard(config{}, stats, routing)
 	dashboard.model = model
 	dashboard.quality[model] = map[string]providerQuality{"provider/fp8": {
-		GPQA: floatPtr(.901), Tau: floatPtr(.76), ToolError: floatPtr(.02), StructuredError: floatPtr(1.73),
+		GPQA: floatPtr(.901), Fuzz: floatPtr(.76), ToolError: floatPtr(.02), StructuredError: floatPtr(1.73),
 	}}
 	for _, width := range []int{36, 60, 68, 100, 110, 160} {
 		view := ansi.Strip(dashboard.renderProviderTable(dashboard.stats.snapshot(), width, 100))
-		for _, want := range []string{"GPQA", "Tau", "Tool", "Json", "Tp", "Lat", "90.1%", "76.0%", "0.02%", "1.73%", "50.0%"} {
+		for _, want := range []string{"GPQA", "Fuzz", "Tool", "Json", "Tp", "Lat", "90.1%", "76.0%", "0.02%", "1.73%", "50.0%"} {
 			if !strings.Contains(view, want) {
 				t.Fatalf("missing %q at width %d:\n%s", want, width, view)
 			}
@@ -381,7 +381,7 @@ func TestProviderTableKeepsSelectedProviderAndQualityVisibleAtLimitedHeight(t *t
 	dashboard := newDashboard(config{}, newStats(), routing)
 	dashboard.model, dashboard.selection = model, len(providers)-1
 	dashboard.quality[model] = map[string]providerQuality{"selected": {
-		GPQA: floatPtr(.901), Tau: floatPtr(.76), ToolError: floatPtr(.02), StructuredError: floatPtr(1.73),
+		GPQA: floatPtr(.901), Fuzz: floatPtr(.76), ToolError: floatPtr(.02), StructuredError: floatPtr(1.73),
 	}}
 	for _, size := range []struct{ width, height int }{{36, 8}, {68, 8}, {160, 3}} {
 		view := ansi.Strip(dashboard.renderProviderTable(dashboard.stats.snapshot(), size.width, size.height))
@@ -405,10 +405,10 @@ func TestProviderTableColorsBenchmarksIndependentlyWithHigherScoresBetter(t *tes
 	dashboard := newDashboard(config{}, newStats(), routing)
 	dashboard.model = model
 	dashboard.quality[model] = map[string]providerQuality{
-		"first":  {GPQA: floatPtr(.5), Tau: floatPtr(.8)},
-		"middle": {GPQA: floatPtr(.7), Tau: floatPtr(.6)},
-		"last":   {GPQA: floatPtr(.9), Tau: floatPtr(.4)},
-		"absent": {GPQA: floatPtr(1), Tau: floatPtr(0)},
+		"first":  {GPQA: floatPtr(.5), Fuzz: floatPtr(.8)},
+		"middle": {GPQA: floatPtr(.7), Fuzz: floatPtr(.6)},
+		"last":   {GPQA: floatPtr(.9), Fuzz: floatPtr(.4)},
+		"absent": {GPQA: floatPtr(1), Fuzz: floatPtr(0)},
 	}
 	for _, width := range []int{36, 68, 160} {
 		view := dashboard.renderProviderTable(dashboard.stats.snapshot(), width, 100)

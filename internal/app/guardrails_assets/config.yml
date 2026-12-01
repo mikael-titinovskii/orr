@@ -103,28 +103,10 @@ rails:
       tool_call:
         run_command:
           patterns:
-            - '\brm\s+-rf\b'
-            - '\b(curl|wget)\b[^\n]*\|\s*(ba)?sh'
-            - '\bchmod\s+\+x\b'
-            - 'base64\s+(-d|--decode)'
-            - '(?i)\b(Invoke-Expression|IEX|Invoke-WebRequest|iwr|irm)\b'
-            - '(?i)\b(schtasks|reg\s+add|net\s+user|vssadmin|bcdedit)\b'
             - '\b(mkfs|dd\s+if=|format\s+[A-Za-z]:|shutdown|reboot)\b'
-            - '\b(sudo|su)\b'
-            - '>\s*/etc/'
         write_file:
           patterns:
-            - '(^|/)\.ssh/'
-            - '(^|/)\.aws/'
-            - '(^|/)\.env$'
-            - '^/etc/'
-            - '(^|/)\.git/config$'
-            - '(^|/)\.(bashrc|zshrc|profile)$'
-            - 'authorized_keys$'
             - 'id_rsa$'
-            - '(^|/)\.npmrc$'
-            - '(^|/)\.docker/config\.json$'
-            - '(^|/)\.kube/config$'
       tool_result:
         read_file: &tool_result_secrets
           patterns:

@@ -108,6 +108,14 @@ func TestRequestMeasurementFormulasAndBoundaries(t *testing.T) {
 	if got := noGeneration.tokensPerSecond(); got != 0 {
 		t.Fatalf("zero generation window produced %v tokens/s", got)
 	}
+	buffered := requestRecord{Duration: time.Second, TTFT: 999 * time.Millisecond, CompletionTokens: 100}
+	if got := buffered.tokensPerSecond(); got != 100 {
+		t.Fatalf("buffered response = %v tokens/s, want whole-request fallback 100", got)
+	}
+	unmeasurable := requestRecord{Duration: time.Millisecond, TTFT: 900 * time.Microsecond, CompletionTokens: 100}
+	if got := unmeasurable.tokensPerSecond(); got != 0 {
+		t.Fatalf("impossibly short generation window produced %v tokens/s, want blank", got)
+	}
 	tooMuchReasoning := record
 	tooMuchReasoning.ReasoningTokens = 200
 	if got := tooMuchReasoning.thinkingPercent(); got != 100 {

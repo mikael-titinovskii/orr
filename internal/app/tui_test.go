@@ -122,6 +122,96 @@ func TestComputeScoresMonthGradientFollowsMonthlyBill(t *testing.T) {
 	}
 }
 
+// Catalog performance and this proxy's own traffic are separate populations, so
+// the mTp and mLat gradients must be scaled against measured values only.
+// Pooling the two used to leave every mTp above the catalog range clamped green
+// and every mLat below it clamped green as well.
+func TestComputeScoresScalesMeasuredColumnsAgainstMeasuredValues(t *testing.T) {
+	providers := []string{"a", "b", "c", "d", "e"}
+	endpoints := make(map[string]endpointMeta, len(providers))
+	measured := make(map[string]measuredMetrics, len(providers))
+	for i, provider := range providers {
+		endpoints[provider] = endpointMeta{
+			Tag:        provider,
+			Throughput: 100 + 10*float64(i),
+			Latency:    500 + 100*float64(i),
+		}
+		// Measured throughput sits above every catalog value and measured
+		// latency below every catalog value: the case that flattened both
+		// gradients when the bounds were shared.
+		measured[provider] = measuredMetrics{
+			throughput: 300 + 100*float64(i),
+			latency:    100 + 100*float64(i),
+		}
+	}
+	scores := computeScores(providers, endpoints, measured, newPredictionRate(float64(predictionWorkloadSteps[defaultPredictionWorkloadStep])))
+	if got := scores["e"].measThroughput; got != 1 {
+		t.Fatalf("fastest measured throughput scored %v, want 1", got)
+	}
+	if got := scores["a"].measThroughput; got != 0 {
+		t.Fatalf("slowest measured throughput scored %v, want 0", got)
+	}
+	if got := scores["a"].measLatency; got != 1 {
+		t.Fatalf("lowest measured latency scored %v, want 1", got)
+	}
+	if got := scores["e"].measLatency; got != 0 {
+		t.Fatalf("highest measured latency scored %v, want 0", got)
+	}
+}
+
+// A fresh 't' result replaces the rolling client P50 in the mTp and mLat cells,
+// and the colour must describe the number printed in the cell rather than the
+// older sample the table no longer shows.
+func TestProviderTableScoresTheMeasuredValueItDisplays(t *testing.T) {
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(previous)
+	const model = "author/model"
+	now := time.Now()
+	providers := []string{"a", "b", "c", "d", "tested"}
+	stats := newStats()
+	for i, provider := range providers {
+		stats.record(requestRecord{
+			Time:             now,
+			Model:            model,
+			Provider:         provider,
+			Status:           200,
+			TTFT:             time.Duration(200+100*i) * time.Millisecond,
+			Duration:         time.Second,
+			CompletionTokens: 100 + 20*i,
+		})
+	}
+	routing := newRoutingState(map[string]providerConfig{model: {Order: providers, UpdatedAt: now}}, time.Hour)
+	routing.setCurrentModel(model)
+	dashboard := newDashboard(config{}, stats, routing)
+	dashboard.model = model
+	dashboard.testResults[testResultKey(model, "tested")] = providerTestMsg{
+		model: model, provider: "tested", tps: 900, ttft: 50 * time.Millisecond,
+		runs: providerTestRounds, testedAt: now,
+	}
+
+	data := dashboard.providerTableData(stats.snapshot())
+	if got := data.measured["tested"]; got.throughput != 900 || got.latency != 50 {
+		t.Fatalf("displayed measurement = %+v, want the fresh test result", got)
+	}
+	scores := data.scores["tested"]
+	if got := scores.measThroughput; got != 1 {
+		t.Fatalf("tested throughput scored %v, want 1 against the displayed values", got)
+	}
+	if got := scores.measLatency; got != 1 {
+		t.Fatalf("tested latency scored %v, want 1 against the displayed values", got)
+	}
+	table := dashboard.renderProviderTableData(data, 160, 100)
+	for _, want := range []string{
+		lipgloss.NewStyle().Foreground(gradientColor(displayContrastScore(scores.measThroughput))).Render("900"),
+		lipgloss.NewStyle().Foreground(gradientColor(displayContrastScore(scores.measLatency))).Render("50"),
+	} {
+		if !strings.Contains(table, want) {
+			t.Fatalf("mTp/mL at cell is not coloured for the value it shows (%q):\n%s", want, table)
+		}
+	}
+}
+
 func TestDisplayMonthSpendPrefersPolledKeySpend(t *testing.T) {
 	now := time.Date(2026, time.August, 29, 12, 0, 0, 0, time.UTC)
 	snap := statsSnapshot{
@@ -703,6 +793,72 @@ func TestOverlayWatermarkKeepsAnsiStyling(t *testing.T) {
 	}
 }
 
+// The Guard column has to survive the real layout at the narrowest width the
+// wide table is drawn: the outcome, the surface and the score all have to fit,
+// or a block and a failed check become indistinguishable again.
+func TestRenderLogGuardColumnFitsAtMinimumWidth(t *testing.T) {
+	base := requestRecord{
+		Time:     time.Date(2026, time.November, 23, 18, 19, 26, 0, time.UTC),
+		Model:    "deepseek/deepseek-v4.1-flash-1017",
+		Provider: "coreweave/fp8",
+		Status:   http.StatusBadGateway,
+		Err:      true,
+	}
+	checked := base
+	checked.GuardBlocked, checked.GuardPhase = true, "output"
+	checked.GuardRail, checked.GuardLabel = "hf classifier check output", "MALICIOUS 0.973"
+	cases := []struct {
+		name   string
+		record requestRecord
+		want   string
+	}{
+		{"blocked", checked, "blk out:hf .97"},
+		{"tool result rule", func() requestRecord {
+			record := base
+			record.GuardBlocked, record.GuardPhase = true, "tool_result"
+			record.GuardRail = "regex check tool result"
+			return record
+		}(), "blk tool:result"},
+		{"observed", func() requestRecord {
+			record := base
+			record.Status, record.Err = http.StatusOK, false
+			record.GuardObserved, record.GuardPhase = true, "input"
+			record.GuardRail = "injection detection"
+			return record
+		}(), "obs in:inject"},
+		{"unavailable", func() requestRecord {
+			record := base
+			record.GuardBlocked, record.GuardUnavailable = false, true
+			record.GuardPhase, record.GuardRail = "output", guardRailUnavailable
+			record.GuardLabel = ""
+			return record
+		}(), "n/a out"},
+		{"skipped", func() requestRecord {
+			record := base
+			record.Status, record.Err = http.StatusOK, false
+			record.GuardUnavailable, record.GuardSkipped = false, true
+			record.GuardPhase, record.GuardRail = "output", guardRailSkipped
+			record.GuardLabel = ""
+			return record
+		}(), "skip out"},
+	}
+	header := ansi.Strip(renderLogTableHeader(logTableMinWidth))
+	if !strings.Contains(header, "Guard") {
+		t.Fatalf("the log header lost the Guard column:\n%s", header)
+	}
+	for _, test := range cases {
+		row := ansi.Strip(renderLogRows([]requestRecord{test.record}, logTableMinWidth))
+		if !strings.Contains(row, test.want) {
+			t.Fatalf("%s row = %q, want %q", test.name, row, test.want)
+		}
+		// Nothing in a guard cell may be cut: a truncated rail would read as a
+		// different rail.
+		if width := lipgloss.Width(logGuardCell(test.record)); width > logTableGuardWidth {
+			t.Fatalf("%s cell is %d cells wide, want at most %d", test.name, width, logTableGuardWidth)
+		}
+	}
+}
+
 func TestRenderLogTableAlignsColumnsAndTruncatesCells(t *testing.T) {
 	now := time.Date(2026, time.August, 29, 12, 0, 0, 0, time.UTC)
 	record := requestRecord{
@@ -755,7 +911,10 @@ func TestRenderLogTableFitsRequestedWidth(t *testing.T) {
 // A request that answered normally must render as it did before the loop mark
 // existed: no mark anywhere, and every column exactly where it was.
 func TestRenderLogRowsMarkLoopsWithoutMovingColumns(t *testing.T) {
-	const width = 200
+	// Wide enough that the model and provider columns are past their minimums
+	// and can hold the identifiers whole; the mark's placement is what this
+	// checks, not truncation.
+	const width = 220
 	base := requestRecord{
 		Time:     time.Date(2026, time.October, 18, 12, 0, 0, 0, time.UTC),
 		Model:    "moonshotai/kimi-k3",
@@ -832,7 +991,7 @@ func TestRenderLogRowsMarkLoopsWithoutMovingColumns(t *testing.T) {
 	// Nothing is held back on a row that did not loop: a model name that fills
 	// its whole column still renders in full, and only a looped row gives cells
 	// up to the mark.
-	modelWidth, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ := logTableWidths(width)
+	modelWidth := logTableColumns(width)[logTableModelColumn]
 	full := strings.Repeat("m", modelWidth)
 	filled := base
 	filled.Model = full
@@ -898,7 +1057,7 @@ func TestRenderLogTableNarrowFallbackAndErrorStyling(t *testing.T) {
 	record := requestRecord{Time: time.Now(), Model: "model", Provider: "provider", Status: 500, Err: true}
 	got := renderLogTableHeader(40) + "\n" + renderLogRows([]requestRecord{record}, 40)
 	plain := ansi.Strip(got)
-	if !strings.Contains(plain, "Time  Code  Duration  Cost") || !strings.Contains(plain, "Model / Provider") {
+	if !strings.Contains(plain, "Time  Guard  Code  Duration  Cost") || !strings.Contains(plain, "Model / Provider") {
 		t.Fatalf("narrow table did not use the compact layout:\n%s", plain)
 	}
 	if !strings.Contains(plain, "model / provider") || !strings.Contains(plain, "500") {
@@ -1000,7 +1159,7 @@ func TestRenderLogTableShadesHeaderAndFailedRows(t *testing.T) {
 	// Half the columns are shaded; termenv folds the row's foreground and the
 	// stripe background into a single escape, so match on the color alone.
 	stripe := fmt.Sprintf("48;5;%s", logStripeColor)
-	if n := strings.Count(errorRow, stripe); n != len(widths)/2 {
+	if n := strings.Count(errorRow, stripe); n != (len(widths)+1)/2 {
 		t.Fatalf("shaded column count = %d, want %d:\n%q", n, len(widths)/2, errorRow)
 	}
 	if strings.Contains(okRow, "38;5;203") {
@@ -1790,6 +1949,97 @@ func TestKeyAStartsTestsForAllProviders(t *testing.T) {
 	}
 }
 
+func TestKeyASkipsBlockedProvidersWhenSomeAreRoutable(t *testing.T) {
+	const model = "moonshotai/kimi-k3"
+	routing := newRoutingState(map[string]providerConfig{model: {Order: []string{"blocked", "fast"}}}, time.Hour)
+	routing.setCurrentModel(model)
+	if _, err := routing.markBlocked(model, "blocked", "guardrail"); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newDashboard(config{}, newStats(), routing)
+	dashboard.syncModel()
+	tested := make(map[string]bool)
+	dashboard.testProvider = func(_, provider string) (providerTestSample, error) {
+		tested[provider] = true
+		return pingSample(100, 100*time.Millisecond), nil
+	}
+	updated, cmd := dashboard.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	result := updated.(dashboardModel)
+	if cmd == nil {
+		t.Fatal("a key returned no command")
+	}
+	if result.testing[testResultKey(model, "blocked")] {
+		t.Fatal("a blocked provider was marked for testing")
+	}
+	if !result.testing[testResultKey(model, "fast")] {
+		t.Fatal("the routable provider was not marked for testing")
+	}
+	if batch, ok := cmd().(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			if msg := sub(); msg != nil {
+				updated, _ = result.Update(msg)
+				result = updated.(dashboardModel)
+			}
+		}
+	}
+	if tested["blocked"] {
+		t.Fatal("a blocked provider was tested")
+	}
+	if !tested["fast"] {
+		t.Fatal("the routable provider was not tested")
+	}
+}
+
+func TestKeyAShowsEachProviderResultAsItFinishes(t *testing.T) {
+	const model = "moonshotai/kimi-k3"
+	routing := newRoutingState(map[string]providerConfig{model: {Order: []string{"slow", "fast"}}}, time.Hour)
+	routing.setCurrentModel(model)
+	dashboard := newDashboard(config{}, newStats(), routing)
+	dashboard.syncModel()
+	dashboard.testProvider = func(_, provider string) (providerTestSample, error) {
+		if provider == "fast" {
+			return pingSample(200, 200*time.Millisecond), nil
+		}
+		return pingSample(20, time.Second), nil
+	}
+	updated, cmd := dashboard.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	result := updated.(dashboardModel)
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("a key did not return per-provider commands")
+	}
+	var fast tea.Msg
+	for _, sub := range batch {
+		if sub == nil {
+			continue
+		}
+		if msg := sub(); msg != nil {
+			if testMsg, ok := msg.(providerTestMsg); ok && testMsg.provider == "fast" {
+				fast = msg
+			}
+		}
+	}
+	if fast == nil {
+		t.Fatal("no result for the fast provider")
+	}
+	updated, _ = result.Update(fast)
+	result = updated.(dashboardModel)
+	// The provider that finished first is displayed at once...
+	if got := result.measuredDisplayMetrics("fast", measuredMetrics{}); got.throughput != 200 {
+		t.Fatalf("fast mTp = %v, want 200 before the slow result arrives", got.throughput)
+	}
+	// ...while one still in flight has neither a result nor a cleared mark.
+	if !result.testing[testResultKey(model, "slow")] {
+		t.Fatal("slow provider was cleared before its result arrived")
+	}
+	if _, ok := result.testResults[testResultKey(model, "slow")]; ok {
+		t.Fatal("slow provider has a result before it finished")
+	}
+}
+
 func TestKeyASortsProvidersAndSelectsBestAutoProvider(t *testing.T) {
 	const model = "moonshotai/kimi-k3"
 	routing := newRoutingState(map[string]providerConfig{model: {Order: []string{"slow", "fast"}}}, time.Hour)
@@ -2316,7 +2566,7 @@ func TestProviderTableOrderKeyCyclesColumns(t *testing.T) {
 		providerSortMonth,
 		providerSortInput, providerSortOutput, providerSortCache, providerSortThroughput,
 		providerSortMeasuredThroughput, providerSortLatency, providerSortMeasuredLatency,
-		providerSortGPQA, providerSortTau, providerSortToolError, providerSortJSONError,
+		providerSortGPQA, providerSortFuzz, providerSortToolError, providerSortJSONError,
 		providerSortAPIError, providerSortMeasuredToolError, providerSortRoute,
 	}
 	for _, column := range want {
@@ -2864,6 +3114,39 @@ func TestProviderMeasuredMetricsRespectsTTL(t *testing.T) {
 	tpsCheap, latCheap := providerMeasuredMetrics(records, model, "cheap", now)
 	if tpsCheap != 0 || latCheap != 0 {
 		t.Fatalf("expected 0 for unrequested provider, got tps=%v, lat=%v", tpsCheap, latCheap)
+	}
+}
+
+func TestProviderMeasuredMetricsIgnoresBenchmarkPings(t *testing.T) {
+	const model = "author/model"
+	now := time.Date(2026, time.November, 23, 18, 0, 0, 0, time.UTC)
+	records := []requestRecord{
+		{
+			Time:             now.Add(-time.Minute),
+			Model:            model,
+			Provider:         "provider",
+			Status:           200,
+			TTFT:             200 * time.Millisecond,
+			Duration:         time.Second,
+			CompletionTokens: 100,
+		},
+		{
+			Time:             now.Add(-time.Minute),
+			Model:            model,
+			Provider:         "provider",
+			Status:           200,
+			TTFT:             50 * time.Microsecond,
+			Duration:         100 * time.Microsecond,
+			CompletionTokens: 64,
+			Benchmark:        true,
+		},
+	}
+	tps, latency := providerMeasuredMetrics(records, model, "provider", now)
+	if tps != 125 {
+		t.Fatalf("measured TPS = %v, want the 125 client tokens/s", tps)
+	}
+	if latency != 200 {
+		t.Fatalf("measured latency = %v, want the 200ms client TTFT", latency)
 	}
 }
 

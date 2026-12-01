@@ -246,6 +246,91 @@ func forwardAttemptLimit(routing *routingState, model, selected string) int {
 	return max(1, len(unique))
 }
 
+// firstTokenClock stamps when an upstream response actually started: the first
+// non-comment byte the provider sent. A stream may open with SSE comment
+// keep-alives while the provider is still queued, and a comment is not a token;
+// the first data line is where generation begins, which is the moment
+// OpenRouter's own latency reports.
+//
+// The body cannot be measured at the client boundary. The guardrail response
+// gate holds a prefix before forwarding, so a forward-time stamp lands at the
+// gate's release — for a thinking model, after its whole reasoning phase — and
+// the tokens generated during the hold then divide by a generation window that
+// excludes them, inflating mTp as well as mLat.
+type firstTokenClock struct {
+	mu          sync.Mutex
+	streaming   bool
+	now         func() time.Duration
+	elapsed     time.Duration
+	marked      bool
+	atLineStart bool
+	comment     bool
+}
+
+func newFirstTokenClock(streaming bool, now func() time.Duration) *firstTokenClock {
+	return &firstTokenClock{streaming: streaming, now: now, atLineStart: true}
+}
+
+// observe scans one chunk of upstream bytes for the start of the response.
+func (c *firstTokenClock) observe(chunk []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.marked {
+		return
+	}
+	for _, b := range chunk {
+		if !c.streaming {
+			c.stamp()
+			return
+		}
+		if c.comment {
+			if b == '\n' {
+				c.comment, c.atLineStart = false, true
+			}
+			continue
+		}
+		if c.atLineStart {
+			if b == '\n' || b == '\r' {
+				continue
+			}
+			if b == ':' {
+				c.comment, c.atLineStart = true, false
+				continue
+			}
+			c.stamp()
+			return
+		}
+		if b == '\n' {
+			c.atLineStart = true
+		}
+	}
+}
+
+func (c *firstTokenClock) stamp() {
+	c.elapsed, c.marked = c.now(), true
+}
+
+func (c *firstTokenClock) first() (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.elapsed, c.marked
+}
+
+// firstTokenBody feeds every upstream read into the clock at the source, before
+// any proxy-side buffering — the guardrail prefix gate included — can delay it.
+type firstTokenBody struct {
+	io.ReadCloser
+	clock *firstTokenClock
+}
+
+func (b *firstTokenBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.clock.observe(p[:n])
+	}
+	return n, err
+}
+
 func (p *proxy) forward(w http.ResponseWriter, incoming *http.Request) (requestRecord, error) {
 	p.stats.beginRequest()
 	defer p.stats.endRequest()
@@ -551,8 +636,23 @@ func (p *proxy) forward(w http.ResponseWriter, incoming *http.Request) (requestR
 	if record.Err {
 		logUpstreamError(incoming.Method, incoming.URL.Path, record, resp.StatusCode, errorBody, len(modified))
 	}
+	var firstToken *firstTokenClock
+	if !record.Err {
+		firstToken = newFirstTokenClock(isEventStream(resp.Header.Get("Content-Type")),
+			func() time.Duration { return p.now().Sub(started) })
+		resp.Body = &firstTokenBody{ReadCloser: resp.Body, clock: firstToken}
+	}
+	stampFirstToken := func() {
+		if firstToken == nil || record.TTFT != 0 {
+			return
+		}
+		if elapsed, ok := firstToken.first(); ok {
+			record.TTFT = elapsed
+		}
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && mutablePaths[incoming.URL.Path] {
 		blocked, rail, guardErr := p.guardUpstreamResponse(incoming.Context(), resp, &record)
+		stampFirstToken()
 		if guardErr != nil {
 			writeGuardrailUnavailable(w)
 			record.Status, record.Err, record.Duration = http.StatusServiceUnavailable, true, p.now().Sub(started)
@@ -587,11 +687,7 @@ func (p *proxy) forward(w http.ResponseWriter, incoming *http.Request) (requestR
 		}
 		sink.Flush()
 	}
-	stage := newStreamStage(incoming.URL.Path, p.cfg.Loop, resp, sink, func() {
-		if record.TTFT == 0 {
-			record.TTFT = p.now().Sub(started)
-		}
-	})
+	stage := newStreamStage(incoming.URL.Path, p.cfg.Loop, resp, sink)
 	// The stage keeps accumulating every byte it reads into this same tail, so
 	// usage, cost, and the refusal and rate-limit parsers still read the
 	// response's end exactly as they did when this loop lived here.
@@ -604,6 +700,7 @@ func (p *proxy) forward(w http.ResponseWriter, incoming *http.Request) (requestR
 		stage.continuation = p.loopContinuation(incoming.Context(), incoming.URL.Path, target, incoming.Header, modified, record.Provider)
 	}
 	verdict, streamErr := stage.Run()
+	stampFirstToken()
 	tail = stage.tail
 	if verdict != nil {
 		record.Loop = true

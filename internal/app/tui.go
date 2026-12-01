@@ -622,6 +622,21 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.model == "" || len(providers) == 0 || (m.testProvider == nil && m.testAllProviders == nil) || len(m.allTesting[m.model]) > 0 {
 				break
 			}
+			// Blocked providers are not measured: every round would spend a
+			// request to be told again that the account cannot route there.
+			// When nothing is routable they are all re-probed instead, which is
+			// how a relaxed policy reaches an endpoint without a refresh.
+			if blocked := m.routing.blockedProviders(m.model); len(blocked) > 0 {
+				routable := make([]string, 0, len(providers))
+				for _, provider := range providers {
+					if _, isBlocked := blocked[provider]; !isBlocked {
+						routable = append(routable, provider)
+					}
+				}
+				if len(routable) > 0 {
+					providers = routable
+				}
+			}
 			pending := make(map[string]bool, len(providers))
 			alreadyTesting := make(map[string]bool, len(providers))
 			for _, provider := range providers {
@@ -960,12 +975,50 @@ func (m *dashboardModel) refreshLog() {
 	}
 }
 
-const logTableMinWidth = 171
-
 // logTableTimeWidth is the width of the leading Time column, which every row
-// renders as 15:04:05. It is named so that logTableWidths and logTableColumns,
-// which both need it, cannot drift apart.
+// renders as 15:04:05. It is named so that logTableFixedWidths, which needs it,
+// and the rows themselves cannot drift apart.
 const logTableTimeWidth = 8
+
+// logTableModelColumn and logTableProviderColumn are the two columns that share
+// whatever width is left of the pane; every other column keeps a fixed width.
+const (
+	logTableModelColumn    = 1
+	logTableProviderColumn = 2
+
+	logTableMinimumModel    = 9
+	logTableMaximumModel    = 36
+	logTableMinimumProvider = 10
+	logTableMaximumProvider = 18
+)
+
+// logTableGuardWidth holds the widest verdict the column has to show,
+// "blk tool:result .97", without cutting the rail.
+const logTableGuardWidth = 18
+
+// logTableFixedWidths is the width of every column in display order. The two
+// flexible columns hold their minimum here, so summing the slice gives the
+// narrowest pane that still holds the whole table.
+var logTableFixedWidths = []int{
+	logTableTimeWidth, // Time
+	logTableMinimumModel,
+	logTableMinimumProvider,
+	6,                  // Reason
+	logTableGuardWidth, // Guard
+	4,                  // Code
+	// Duration, Chk, Mod, In, Uncached, Out, Think%, Tp, Lat, Cost, CR, CW, C%
+	9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+}
+
+// logTableMinWidth is where the compact rows take over: below it the table
+// cannot hold every column at its minimum.
+var logTableMinWidth = func() int {
+	width := len(logTableFixedWidths) - 1 // separators between columns
+	for _, column := range logTableFixedWidths {
+		width += column
+	}
+	return width
+}()
 
 // renderLogRows renders only the scrollable body. The fixed header is rendered
 // beside the viewport so PgUp/PgDn never moves it out of view.
@@ -974,7 +1027,8 @@ func renderLogRows(records []requestRecord, width int) string {
 	if tableWidth < logTableMinWidth {
 		return renderCompactLogRows(records, width)
 	}
-	modelWidth, providerWidth, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ := logTableWidths(tableWidth)
+	widths := logTableColumns(tableWidth)
+	modelWidth, providerWidth := widths[logTableModelColumn], widths[logTableProviderColumn]
 	lines := make([]string, 0, len(records))
 	for _, record := range records {
 		cells := []string{
@@ -982,6 +1036,7 @@ func renderLogRows(records []requestRecord, width int) string {
 			logModelText(record, modelWidth),
 			shorten(record.Provider, providerWidth),
 			logReasoningText(record),
+			logGuardCell(record),
 			fmt.Sprintf("%d", record.Status),
 			logDurationText(record.Duration),
 			logCheckTimeText(record.GuardNonModel),
@@ -997,7 +1052,7 @@ func renderLogRows(records []requestRecord, width int) string {
 			logCacheWriteText(record),
 			logCachePercentText(record),
 		}
-		line := renderLogTableRow(cells, logTableColumns(tableWidth), logRowForeground(record))
+		line := renderLogTableRow(cells, widths, logRowForeground(record))
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
@@ -1008,25 +1063,17 @@ func logTableWidth(width int) int {
 }
 
 func logTableColumns(width int) []int {
-	modelWidth, providerWidth, reasonWidth, statusWidth, durationWidth, guardCheckWidth, guardModelWidth, tokenInWidth, tokenInUncachedWidth, tokenOutWidth, thinkPercentWidth, speedWidth, latencyWidth, costWidth, cacheReadWidth, cacheWriteWidth, cachePercentWidth := logTableWidths(width)
-	return []int{logTableTimeWidth, modelWidth, providerWidth, reasonWidth, statusWidth, durationWidth, guardCheckWidth, guardModelWidth, tokenInWidth, tokenInUncachedWidth, tokenOutWidth, thinkPercentWidth, speedWidth, latencyWidth, costWidth, cacheReadWidth, cacheWriteWidth, cachePercentWidth}
-}
-
-func logTableWidths(width int) (model, provider, reason, status, duration, guardCheck, guardModel, tokenIn, tokenInUncached, tokenOut, thinkPercent, speed, latency, cost, cacheRead, cacheWrite, cachePercent int) {
-	const (
-		// Every metric column shares one width: a grouped token count reaches
-		// nine cells, and holding the narrower columns to it too keeps the
-		// table a regular grid rather than a ragged one.
-		fixed           = logTableTimeWidth + 6 + 4 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 17 // fixed columns plus separators
-		minimumModel    = 9
-		minimumProvider = 10
-		maximumModel    = 36
-		maximumProvider = 18
-	)
-	variable := max(0, width-fixed-minimumModel-minimumProvider)
-	model = min(maximumModel, minimumModel+variable/2)
-	provider = min(maximumProvider, minimumProvider+variable-variable/2)
-	return model, provider, 6, 4, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+	widths := append([]int(nil), logTableFixedWidths...)
+	fixed := len(widths) - 1 // separators between columns
+	for index, column := range widths {
+		if index != logTableModelColumn && index != logTableProviderColumn {
+			fixed += column
+		}
+	}
+	variable := max(0, width-fixed-logTableMinimumModel-logTableMinimumProvider)
+	widths[logTableModelColumn] = min(logTableMaximumModel, logTableMinimumModel+variable/2)
+	widths[logTableProviderColumn] = min(logTableMaximumProvider, logTableMinimumProvider+variable-variable/2)
+	return widths
 }
 
 func logTableHeaderHeight(width int) int {
@@ -1040,7 +1087,7 @@ func renderLogTableHeader(width int) string {
 	tableWidth := logTableWidth(width)
 	if tableWidth < logTableMinWidth {
 		return dimStyle.Render(strings.Join([]string{
-			shorten("Time  Code  Duration  Cost", width),
+			shorten("Time  Guard  Code  Duration  Cost", width),
 			shorten("Model / Provider  Reason  In  Uncached  Out  Think%  Tp  Lat  Chk  Mod  CR  CW  C%", width),
 		}, "\n"))
 	}
@@ -1049,10 +1096,10 @@ func renderLogTableHeader(width int) string {
 
 // logTableHeaderCells are the column labels of the wide log table, in the same
 // order as logTableColumns. They are abbreviated so the table stays compact.
-var logTableHeaderCells = []string{"Time", "Model", "Provider", "Reason", "Code", "Duration", "Chk", "Mod", "In", "Uncached", "Out", "Think%", "Tp", "Lat", "Cost", "CR", "CW", "C%"}
+var logTableHeaderCells = []string{"Time", "Model", "Provider", "Reason", "Guard", "Code", "Duration", "Chk", "Mod", "In", "Uncached", "Out", "Think%", "Tp", "Lat", "Cost", "CR", "CW", "C%"}
 
-// logTableFirstMetricColumn is the index of Duration, the first column holding
-// a measured value rather than an identifier. It and everything after it is
+// logTableFirstMetricColumn is the index of Code, the first column holding a
+// measured value rather than an identifier. It and everything after it is
 // centered; the columns before it are left-aligned.
 const logTableFirstMetricColumn = 5
 
@@ -1094,11 +1141,14 @@ func logCellStyles(fg lipgloss.TerminalColor) (plain, shaded lipgloss.Style) {
 // logRowForeground returns the foreground shared by every cell of a log row,
 // or nil when the row takes the terminal's default foreground.
 func logRowForeground(record requestRecord) lipgloss.TerminalColor {
-	if record.GuardBlocked || record.GuardObserved || record.GuardUnavailable {
-		return guardStyle.GetForeground()
-	}
-	if record.apiError() {
+	// A refusal and a check that failed to answer are both errors, and their
+	// status already says so. Only a verdict that reached the client with the
+	// answer is a warning colour: the response was delivered and flagged.
+	if record.GuardBlocked || record.apiError() {
 		return errorStyle.GetForeground()
+	}
+	if record.GuardObserved || record.GuardUnavailable || record.GuardSkipped {
+		return guardStyle.GetForeground()
 	}
 	return nil
 }
@@ -1108,7 +1158,7 @@ func renderCompactLogRows(records []requestRecord, width int) string {
 	for _, record := range records {
 		first := shorten(fmt.Sprintf("%s%s%s  %d  %s  $%.4f", record.Time.Local().Format("15:04:05"), logGuardSuffix(record), logLoopSuffix(record), record.Status, logDurationText(record.Duration), record.Cost), width)
 		second := shorten(fmt.Sprintf("%s / %s  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s", record.Model, record.Provider, logReasoningText(record), logTokenValue(record.PromptTokens), logUncachedText(record), logTokenValue(record.CompletionTokens), logThroughputText(record), logThinkPercentText(record), logLatencyText(record), logCheckTimeText(record.GuardNonModel), logCheckTimeText(record.GuardModel), logCacheReadText(record), logCacheWriteText(record), logCachePercentText(record)), width)
-		if record.GuardBlocked || record.GuardObserved || record.GuardUnavailable {
+		if record.GuardObserved || record.GuardUnavailable || record.GuardSkipped {
 			first = guardStyle.Render(first)
 			second = guardStyle.Render(second)
 		} else if record.apiError() {
@@ -1120,21 +1170,116 @@ func renderCompactLogRows(records []requestRecord, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-// guardMark rides beside the model name for a request the guardrails sidecar
-// judged. A block renders red; an observe verdict renders orange, because the
-// response the client received is unchanged.
-const guardMark = "⊘ GUARD BLOCKED"
+// guardOutcomeText is the outcome the request log prints for a guardrail event.
+// One marker for every event was the misleading part it replaces: a block, an
+// observe verdict on a delivered answer, a check that could not answer, and a
+// check an allow window waived are four different facts about a request.
+const (
+	guardOutcomeBlocked     = "blk"
+	guardOutcomeObserved    = "obs"
+	guardOutcomeUnavailable = "n/a"
+	guardOutcomeSkipped     = "skip"
+)
 
-func logGuardMarker(record requestRecord) string {
-	if record.GuardBlocked || record.GuardObserved || record.GuardUnavailable {
-		return guardMark
+// logGuardOutcome returns the outcome word for record's guardrail event, or
+// blank when the guardrails judged nothing worth reporting.
+func logGuardOutcome(record requestRecord) string {
+	switch {
+	case record.GuardBlocked:
+		return guardOutcomeBlocked
+	case record.GuardSkipped:
+		return guardOutcomeSkipped
+	case record.GuardUnavailable:
+		return guardOutcomeUnavailable
+	case record.GuardObserved:
+		return guardOutcomeObserved
 	}
 	return ""
 }
 
+// guardPhaseShort keeps the check direction readable in a narrow column.
+func guardPhaseShort(phase string) string {
+	switch phase {
+	case "input":
+		return "in"
+	case "tool_result":
+		return "tool"
+	case "output":
+		return "out"
+	}
+	return phase
+}
+
+// guardRailShort names the rail that decided the check rather than repeating the
+// words every rail shares. "hf classifier check input" and "regex check input"
+// both read the request, so the cell keeps the rail an operator would go and
+// edit, prefixed by the surface it read.
+func guardRailShort(rail string) string {
+	rail = strings.TrimSpace(rail)
+	switch rail {
+	case "", guardRailUnavailable, guardRailSkipped:
+		return ""
+	case "injection detection":
+		return "inject"
+	case guardrailLinkageRail:
+		return "unlinked"
+	}
+	if name, tail, ok := strings.Cut(rail, " check "); ok {
+		switch tail {
+		case "tool call":
+			return "call"
+		case "tool result":
+			return "result"
+		}
+		if name == "hf classifier" {
+			return "hf"
+		}
+		return name
+	}
+	return rail
+}
+
+// guardScoreText keeps the classifier's own confidence, which is the difference
+// between an obvious false positive and a real hit. The label is "MALICIOUS
+// 0.973"; the column already says which rail decided, so only the number stays.
+func guardScoreText(label string) string {
+	fields := strings.Fields(label)
+	if len(fields) < 2 {
+		return ""
+	}
+	score, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+	if err != nil || score <= 0 || score > 1 {
+		return ""
+	}
+	return strings.TrimPrefix(strconv.FormatFloat(score, 'f', 2, 64), "0")
+}
+
+// logGuardCell renders the Guard column: what the check decided, which rail and
+// direction decided it, and how sure the classifier was when it had a score.
+func logGuardCell(record requestRecord) string {
+	outcome := logGuardOutcome(record)
+	if outcome == "" {
+		return ""
+	}
+	parts := []string{outcome}
+	rail, phase := guardRailShort(record.GuardRail), guardPhaseShort(record.GuardPhase)
+	switch {
+	case rail != "" && phase != "":
+		parts = append(parts, phase+":"+rail)
+	case rail != "":
+		parts = append(parts, rail)
+	case phase != "":
+		parts = append(parts, phase)
+	}
+	if score := guardScoreText(record.GuardLabel); score != "" {
+		parts = append(parts, score)
+	}
+	return strings.Join(parts, " ")
+}
+
 func logGuardSuffix(record requestRecord) string {
-	if marker := logGuardMarker(record); marker != "" {
-		return " " + marker
+	if cell := logGuardCell(record); cell != "" {
+		return " ⊘ " + cell
 	}
 	return ""
 }
@@ -1180,10 +1325,7 @@ func logLoopSuffix(record requestRecord) string {
 // on rows that never looped. A normal request therefore renders exactly as it
 // did before the mark existed.
 func logModelText(record requestRecord, width int) string {
-	marker := logGuardMarker(record)
-	if marker == "" {
-		marker = logLoopMarker(record)
-	}
+	marker := logLoopMarker(record)
 	if marker == "" {
 		return shorten(record.Model, width)
 	}
@@ -2081,6 +2223,18 @@ func (m dashboardModel) testResultFor(model, provider string) (providerTestMsg, 
 	return r, true
 }
 
+// measuredDisplayMetrics returns the values the mTp and mLat columns show for
+// provider: its rolling client measurement, replaced by a fresh 't' result when
+// one exists. The gradient scores are computed from the same map, so a cell's
+// colour always describes the number printed in it.
+func (m dashboardModel) measuredDisplayMetrics(provider string, measured measuredMetrics) measuredMetrics {
+	if r, fresh := m.testResultFor(m.model, provider); fresh && r.err == nil {
+		measured.throughput = r.tps
+		measured.latency = float64(r.ttft.Milliseconds())
+	}
+	return measured
+}
+
 // defaultProviderCmd launches the `O` probe and returns the command that
 // delivers the provider OpenRouter's default routing chose.
 func (m dashboardModel) defaultProviderCmd() tea.Cmd {
@@ -2124,7 +2278,7 @@ type providerScores struct {
 	measThroughput float64
 	measLatency    float64
 	gpqa           float64
-	tau            float64
+	fuzz           float64
 	orToolError    float64
 	orJSONError    float64
 	apiError       float64
@@ -2137,8 +2291,15 @@ func computeScores(providers []string, endpoints map[string]endpointMeta, measur
 	completions := make(map[string]float64, len(providers))
 	cacheReads := make(map[string]float64, len(providers))
 	months := make(map[string]float64, len(providers))
-	throughputs := make(map[string]float64, len(providers)*2)
-	latencies := make(map[string]float64, len(providers)*2)
+	// Catalog performance and measured client traffic are separate populations:
+	// OpenRouter's Tp/Lat describe the endpoint, while mTp/mL at describe this
+	// proxy's own requests. Scaling one against the other flattens whichever
+	// population falls outside the shared 10th/90th percentile window, so each
+	// column takes its bounds from its own values.
+	throughputs := make(map[string]float64, len(providers))
+	latencies := make(map[string]float64, len(providers))
+	measuredThroughputs := make(map[string]float64, len(providers))
+	measuredLatencies := make(map[string]float64, len(providers))
 	for _, provider := range providers {
 		if ep, ok := endpoints[provider]; ok {
 			if ep.Pricing.Prompt > 0 {
@@ -2154,18 +2315,18 @@ func computeScores(providers []string, endpoints map[string]endpointMeta, measur
 				months[provider] = cost
 			}
 			if ep.Throughput > 0 {
-				throughputs[provider+"_catalog"] = ep.Throughput
+				throughputs[provider] = ep.Throughput
 			}
 			if ep.Latency > 0 {
-				latencies[provider+"_catalog"] = ep.Latency
+				latencies[provider] = ep.Latency
 			}
 		}
 		if m, ok := measured[provider]; ok {
 			if m.throughput > 0 {
-				throughputs[provider+"_meas"] = m.throughput
+				measuredThroughputs[provider] = m.throughput
 			}
 			if m.latency > 0 {
-				latencies[provider+"_meas"] = m.latency
+				measuredLatencies[provider] = m.latency
 			}
 		}
 	}
@@ -2177,6 +2338,8 @@ func computeScores(providers []string, endpoints map[string]endpointMeta, measur
 	monthLow, monthHigh := robustBounds(months)
 	throughputLow, throughputHigh := robustBounds(throughputs)
 	latencyLow, latencyHigh := robustBounds(latencies)
+	measuredThroughputLow, measuredThroughputHigh := robustBounds(measuredThroughputs)
+	measuredLatencyLow, measuredLatencyHigh := robustBounds(measuredLatencies)
 	for _, provider := range providers {
 		scores := providerScores{
 			month:          noScore,
@@ -2188,7 +2351,7 @@ func computeScores(providers []string, endpoints map[string]endpointMeta, measur
 			measThroughput: noScore,
 			measLatency:    noScore,
 			gpqa:           noScore,
-			tau:            noScore,
+			fuzz:           noScore,
 			orToolError:    noScore,
 			orJSONError:    noScore,
 			apiError:       noScore,
@@ -2207,20 +2370,18 @@ func computeScores(providers []string, endpoints map[string]endpointMeta, measur
 			if v, ok := months[provider]; ok {
 				scores.month = scoreFor(v, monthLow, monthHigh)
 			}
-			if v, ok := throughputs[provider+"_catalog"]; ok {
+			if v, ok := throughputs[provider]; ok {
 				scores.throughput = scoreFor(v, throughputHigh, throughputLow)
 			}
-			if v, ok := latencies[provider+"_catalog"]; ok {
+			if v, ok := latencies[provider]; ok {
 				scores.latency = scoreFor(v, latencyLow, latencyHigh)
 			}
 		}
-		if m, ok := measured[provider]; ok {
-			if m.throughput > 0 {
-				scores.measThroughput = scoreFor(m.throughput, throughputHigh, throughputLow)
-			}
-			if m.latency > 0 {
-				scores.measLatency = scoreFor(m.latency, latencyLow, latencyHigh)
-			}
+		if v, ok := measuredThroughputs[provider]; ok {
+			scores.measThroughput = scoreFor(v, measuredThroughputHigh, measuredThroughputLow)
+		}
+		if v, ok := measuredLatencies[provider]; ok {
+			scores.measLatency = scoreFor(v, measuredLatencyLow, measuredLatencyHigh)
 		}
 		result[provider] = scores
 	}
@@ -2314,10 +2475,16 @@ func percentileFloat(values []float64, p float64) float64 {
 // columns.
 //
 // Lat is the median time to first token, matching OpenRouter's latency
-// definition (their "latency" is time to first token).
+// definition (their "latency" is time to first token). The stamp comes from the
+// first non-comment upstream frame, so the guardrail response gate's hold — up
+// to 1.5s after the answer starts, or a thinking model's whole reasoning phase —
+// is not charged to the provider, and the same origin leaves mTp's generation
+// window intact.
 //
-// This is the lived-experience view: every successful request counts, including
-// the client's own traffic. Ranking deliberately does not use it — see
+// This is the lived-experience view: every successful client request counts.
+// Benchmark pings do not, because their fixed tiny size and near-zero generation
+// window describe the probe rather than the provider. Ranking deliberately does
+// not use this view — see
 // mergeMeasuredProviderResults, which compares providers only on the identical
 // benchmark ping, because client traffic reaches whichever provider is pinned
 // and so cannot be compared against another provider's ping.
@@ -2326,7 +2493,10 @@ func providerMeasuredMetrics(records []requestRecord, model, provider string, no
 	throughputs := make([]float64, 0)
 	latencies := make([]float64, 0)
 	for _, r := range records {
-		if r.Model != model || r.Provider != provider || r.Time.Before(cutoff) || r.apiError() {
+		// Benchmark pings are orr's own tiny probes, not client traffic. Their
+		// generation window can be almost zero, which made a single round report
+		// hundreds of thousands of tokens per second in mTp.
+		if r.Model != model || r.Provider != provider || r.Time.Before(cutoff) || r.apiError() || r.Benchmark {
 			continue
 		}
 		if value := r.tokensPerSecond(); value > 0 {
@@ -2363,7 +2533,7 @@ const (
 	providerSortLatency
 	providerSortMeasuredLatency
 	providerSortGPQA
-	providerSortTau
+	providerSortFuzz
 	providerSortToolError
 	providerSortJSONError
 	providerSortAPIError
@@ -2384,7 +2554,7 @@ var providerSortLabels = [...]string{
 	providerSortLatency:            "Lat",
 	providerSortMeasuredLatency:    "mLat",
 	providerSortGPQA:               "GPQA",
-	providerSortTau:                "Tau",
+	providerSortFuzz:               "Fuzz",
 	providerSortToolError:          "Tool",
 	providerSortJSONError:          "Json",
 	providerSortAPIError:           "mApi",
@@ -2433,7 +2603,7 @@ type providerSortValues struct {
 	in, out, cache              float64
 	throughput, latency         float64
 	measThroughput, measLatency float64
-	gpqa, tau                   float64
+	gpqa, fuzz                  float64
 	toolError, jsonError        float64
 	apiError, measToolError     float64
 }
@@ -2461,8 +2631,8 @@ func (v providerSortValues) sortKey(column providerSortColumn) float64 {
 		return v.measLatency
 	case providerSortGPQA:
 		return descendingKey(v.gpqa)
-	case providerSortTau:
-		return descendingKey(v.tau)
+	case providerSortFuzz:
+		return descendingKey(v.fuzz)
 	case providerSortToolError:
 		return v.toolError
 	case providerSortJSONError:
@@ -2522,7 +2692,7 @@ func (m dashboardModel) providerTableData(snap statsSnapshot) providerTableData 
 	measured := make(map[string]measuredMetrics, len(providers))
 	for _, provider := range providers {
 		tps, latency := providerMeasuredMetrics(snap.MetricsRecords, m.model, provider, now)
-		measured[provider] = measuredMetrics{throughput: tps, latency: latency}
+		measured[provider] = m.measuredDisplayMetrics(provider, measuredMetrics{throughput: tps, latency: latency})
 	}
 	cutoff := now.Add(-measuredMetricsTTL)
 	records := make(map[string][]requestRecord, len(providers))
@@ -2596,7 +2766,7 @@ func (m dashboardModel) providerSortRow(provider string, endpoints map[string]en
 		measThroughput: sortValueMissing,
 		measLatency:    sortValueMissing,
 		gpqa:           sortValueMissing,
-		tau:            sortValueMissing,
+		fuzz:           sortValueMissing,
 		toolError:      sortValueMissing,
 		jsonError:      sortValueMissing,
 		apiError:       sortValueMissing,
@@ -2616,12 +2786,6 @@ func (m dashboardModel) providerSortRow(provider string, endpoints map[string]en
 		values.measThroughput = reportedValue(metrics.throughput)
 		values.measLatency = reportedValue(metrics.latency)
 	}
-	if result, fresh := m.testResultFor(m.model, provider); fresh && result.err == nil {
-		if result.tps > 0 {
-			values.measThroughput = result.tps
-		}
-		values.measLatency = reportedValue(float64(result.ttft.Milliseconds()))
-	}
 	if blocked {
 		// The table blanks these cells: measurements of an endpoint the account
 		// cannot route to no longer describe an available route.
@@ -2631,8 +2795,8 @@ func (m dashboardModel) providerSortRow(provider string, endpoints map[string]en
 	if validQualityValue(quality.GPQA, 1) {
 		values.gpqa = *quality.GPQA
 	}
-	if validQualityValue(quality.Tau, 1) {
-		values.tau = *quality.Tau
+	if validQualityValue(quality.Fuzz, 1) {
+		values.fuzz = *quality.Fuzz
 	}
 	if validQualityValue(quality.ToolError, 100) {
 		values.toolError = *quality.ToolError
@@ -2735,10 +2899,6 @@ func (m dashboardModel) renderProviderTableData(data providerTableData, width, h
 		meas := measured[provider]
 		mToks := meas.throughput
 		mLat := meas.latency
-		if r, fresh := m.testResultFor(m.model, provider); fresh && r.err == nil {
-			mToks = r.tps
-			mLat = float64(r.ttft.Milliseconds())
-		}
 		if isBlocked {
 			// An account-policy refusal makes the endpoint unroutable regardless
 			// of older successes, so those measurements no longer describe an
@@ -2750,7 +2910,7 @@ func (m dashboardModel) renderProviderTableData(data providerTableData, width, h
 		apiErr, toolErr := coloredGroupErrorRates(records[provider], s.apiError, s.toolError)
 		quality := providerQualityCells(m.quality[m.model][provider])
 		quality[0] = styleCell(quality[0], s.gpqa)
-		quality[1] = styleCell(quality[1], s.tau)
+		quality[1] = styleCell(quality[1], s.fuzz)
 		quality[2] = styleQualityError(quality[2], s.orToolError)
 		quality[3] = styleQualityError(quality[3], s.orJSONError)
 		observed := []string{quality[0], quality[1], quality[2], quality[3], apiErr, toolErr}
@@ -2870,10 +3030,6 @@ func (m dashboardModel) renderCompactProviderTable(providers []string, endpoints
 		meas := measured[provider]
 		mToks := meas.throughput
 		mLat := meas.latency
-		if r, fresh := m.testResultFor(m.model, provider); fresh && r.err == nil {
-			mToks = r.tps
-			mLat = float64(r.ttft.Milliseconds())
-		}
 		if isBlocked {
 			mToks, mLat = 0, 0
 			s.measThroughput, s.measLatency = noScore, noScore
@@ -2881,7 +3037,7 @@ func (m dashboardModel) renderCompactProviderTable(providers []string, endpoints
 		apiErr, toolErr := coloredGroupErrorRates(records[provider], s.apiError, s.toolError)
 		quality := providerQualityCells(m.quality[m.model][provider])
 		quality[0] = styleCell(quality[0], s.gpqa)
-		quality[1] = styleCell(quality[1], s.tau)
+		quality[1] = styleCell(quality[1], s.fuzz)
 		quality[2] = styleQualityError(quality[2], s.orToolError)
 		quality[3] = styleQualityError(quality[3], s.orJSONError)
 		monthCell := ""
@@ -2900,10 +3056,10 @@ func (m dashboardModel) renderCompactProviderTable(providers []string, endpoints
 			m.metricLabel("Lat") + " " + styleCell(formatLatency(ep.Latency), s.latency),
 			m.metricLabel("mLat") + " " + styleCell(formatLatency(mLat), s.measLatency),
 			m.metricLabel("GPQA") + " " + quality[0],
-			m.metricLabel("Tau") + " " + quality[1],
+			m.metricLabel("Fuzz") + " " + quality[1],
 		}
 		if width < 60 {
-			observed := []string{m.metricLabel("GPQA") + " " + quality[0], m.metricLabel("Tau") + " " + quality[1]}
+			observed := []string{m.metricLabel("GPQA") + " " + quality[0], m.metricLabel("Fuzz") + " " + quality[1]}
 			lines = append(lines, ansi.Wrap(strings.Join(pricing, " "), max(1, width), ""))
 			lines = append(lines, ansi.Wrap(strings.Join(performance[:4], " "), max(1, width), ""))
 			lines = append(lines, ansi.Wrap(strings.Join(observed, " "), max(1, width), ""))

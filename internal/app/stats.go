@@ -92,6 +92,10 @@ type requestRecord struct {
 	GuardBlocked     bool   `json:"guard_blocked,omitempty"`
 	GuardObserved    bool   `json:"guard_observed,omitempty"`
 	GuardUnavailable bool   `json:"guard_unavailable,omitempty"`
+	// GuardSkipped marks a check an operator's allow window waived. Nothing
+	// judged the request, so the row must say the check was skipped rather than
+	// let it pass for an observed verdict.
+	GuardSkipped bool `json:"guard_skipped,omitempty"`
 	// GuardModel and GuardNonModel split what the gate cost the request.
 	// GuardModel is the classifier's own share, measured inside the sidecar and
 	// returned on the check response; GuardNonModel is everything else, the rule
@@ -117,10 +121,31 @@ type requestRecord struct {
 	ProviderFailureHandled bool `json:"-"`
 }
 
+// maxMeasurableTokensPerSecond is the highest generated rate an observed
+// generation window can support. Windows below the rate imply that the first and
+// last bytes reached the proxy in the same instant — a non-streaming body, whose
+// bytes arrive with generation already finished, or a response the client read
+// back all at once — so the window measures the handoff rather than generation.
+const maxMeasurableTokensPerSecond = 10_000
+
 func (r requestRecord) tokensPerSecond() float64 {
-	generation := r.Duration - r.TTFT
-	if generation <= 0 || r.CompletionTokens <= 0 {
+	if r.Duration <= 0 || r.CompletionTokens <= 0 {
 		return 0
+	}
+	generation := r.Duration - r.TTFT
+	if generation <= 0 {
+		return 0
+	}
+	minimumWindow := time.Duration(float64(time.Second) * float64(r.CompletionTokens) / maxMeasurableTokensPerSecond)
+	if generation < minimumWindow {
+		// Fall back to the whole request as a lower bound. If even that exceeds
+		// the ceiling, the request is too short to measure and stays blank rather
+		// than reporting a fabricated rate.
+		whole := float64(r.CompletionTokens) / r.Duration.Seconds()
+		if whole > maxMeasurableTokensPerSecond {
+			return 0
+		}
+		return whole
 	}
 	return float64(r.CompletionTokens) / generation.Seconds()
 }

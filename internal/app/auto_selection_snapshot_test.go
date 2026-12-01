@@ -32,7 +32,7 @@ type autoSelectionSnapshot struct {
 		TPS       float64  `json:"tps"`
 		TTFTms    float64  `json:"ttft_ms"`
 		GPQA      *float64 `json:"gpqa"`
-		Tau       *float64 `json:"tau"`
+		Fuzz      *float64 `json:"fuzz"`
 		ToolError *float64 `json:"tool_error"`
 		JSONError *float64 `json:"json_error"`
 		APIError  float64  `json:"api_error"`
@@ -102,7 +102,7 @@ func testAutoSelectionSnapshot(t *testing.T, snapshot autoSelectionSnapshot, rot
 		if p.TPS > 0 {
 			results = append(results, benchmarkResult(p.Tag, p.TPS, time.Duration(p.TTFTms*float64(time.Millisecond))))
 		}
-		qualities[p.Tag] = providerQuality{GPQA: p.GPQA, Tau: p.Tau, ToolError: p.ToolError, StructuredError: p.JSONError}
+		qualities[p.Tag] = providerQuality{GPQA: p.GPQA, Fuzz: p.Fuzz, ToolError: p.ToolError, StructuredError: p.JSONError}
 		apiErrors[p.Tag] = p.APIError
 	}
 	routing := newRoutingState(map[string]providerConfig{model: cfg}, time.Hour)

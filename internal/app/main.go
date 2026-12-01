@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 )
 
-const Version = "1.6.3"
+const Version = "1.7.0"
 
 // defaultEnvPath keeps repository-local development unchanged while allowing a
 // system-installed binary to find the configuration created by the installer.

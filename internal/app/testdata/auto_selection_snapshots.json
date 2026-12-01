@@ -3,10 +3,10 @@
     "name": "mixed field chooses balanced premium",
     "why": "Premium's speed and quality justify its price; neither the cheapest nor fastest provider offers the best deal.",
     "providers": [
-      {"tag":"value","input":0.5,"output":2,"cache":0.05,"tps":180,"ttft_ms":600,"gpqa":0.85,"tau":0.70,"tool_error":0.1,"json_error":0.2},
-      {"tag":"premium","input":0.9,"output":3.6,"cache":0.09,"tps":350,"ttft_ms":300,"gpqa":0.92,"tau":0.82,"tool_error":0.01,"json_error":0.02},
-      {"tag":"bargain","input":0.4,"output":1.6,"cache":0.04,"tps":140,"ttft_ms":900,"gpqa":0.72,"tau":0.50,"tool_error":2,"json_error":1},
-      {"tag":"fastest","input":1.5,"output":6,"cache":0.15,"tps":500,"ttft_ms":150,"gpqa":0.95,"tau":0.85,"tool_error":0.01,"json_error":0.01}
+      {"tag":"value","input":0.5,"output":2,"cache":0.05,"tps":180,"ttft_ms":600,"gpqa":0.85,"fuzz":0.70,"tool_error":0.1,"json_error":0.2},
+      {"tag":"premium","input":0.9,"output":3.6,"cache":0.09,"tps":350,"ttft_ms":300,"gpqa":0.92,"fuzz":0.82,"tool_error":0.01,"json_error":0.02},
+      {"tag":"bargain","input":0.4,"output":1.6,"cache":0.04,"tps":140,"ttft_ms":900,"gpqa":0.72,"fuzz":0.50,"tool_error":2,"json_error":1},
+      {"tag":"fastest","input":1.5,"output":6,"cache":0.15,"tps":500,"ttft_ms":150,"gpqa":0.95,"fuzz":0.85,"tool_error":0.01,"json_error":0.01}
     ],
     "want_best":"premium", "want_pin":"premium"
   },
@@ -14,8 +14,8 @@
     "name":"quality justifies five percent premium",
     "why":"The quality improvement outweighs the price premium when choosing a new pin.",
     "providers":[
-      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"tau":0.55,"tool_error":2,"json_error":2},
-      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0}
+      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"fuzz":0.55,"tool_error":2,"json_error":2},
+      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0}
     ],
     "want_best":"quality", "want_pin":"quality"
   },
@@ -23,8 +23,8 @@
     "name":"quality does not justify ten percent premium",
     "why":"Better quality has bounded influence; budget still has the lower adjusted score.",
     "providers":[
-      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"tau":0.55,"tool_error":2,"json_error":2},
-      {"tag":"quality","input":1.1,"output":4.4,"cache":0.11,"tps":200,"ttft_ms":400,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0}
+      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"fuzz":0.55,"tool_error":2,"json_error":2},
+      {"tag":"quality","input":1.1,"output":4.4,"cache":0.11,"tps":200,"ttft_ms":400,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0}
     ],
     "want_best":"budget", "want_pin":"budget"
   },
@@ -33,8 +33,8 @@
     "why":"Quality improves the deal by about 3.4 percent, below the 5 percent switch threshold.",
     "incumbent":"budget",
     "providers":[
-      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"tau":0.55,"tool_error":2,"json_error":2},
-      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0}
+      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"fuzz":0.55,"tool_error":2,"json_error":2},
+      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0}
     ],
     "want_best":"budget", "want_pin":"budget"
   },
@@ -43,17 +43,17 @@
     "why":"At a 1 percent premium, quality improves the adjusted deal by over 5 percent.",
     "incumbent":"budget",
     "providers":[
-      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"tau":0.55,"tool_error":2,"json_error":2},
-      {"tag":"quality","input":1.01,"output":4.04,"cache":0.101,"tps":200,"ttft_ms":400,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0}
+      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"fuzz":0.55,"tool_error":2,"json_error":2},
+      {"tag":"quality","input":1.01,"output":4.04,"cache":0.101,"tps":200,"ttft_ms":400,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0}
     ],
     "want_best":"quality", "want_pin":"quality"
   },
   {
     "name":"tool and json reliability beat slightly higher benchmark scores",
-    "why":"Combined tool and JSON failures outweigh the small GPQA and Tau lead at equal cost and speed.",
+    "why":"Combined tool and JSON failures outweigh the small GPQA and Fuzz lead at equal cost and speed.",
     "providers":[
-      {"tag":"benchmarks","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.91,"tau":0.81,"tool_error":3,"json_error":3},
-      {"tag":"reliable","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.90,"tau":0.80,"tool_error":0,"json_error":0}
+      {"tag":"benchmarks","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.91,"fuzz":0.81,"tool_error":3,"json_error":3},
+      {"tag":"reliable","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.90,"fuzz":0.80,"tool_error":0,"json_error":0}
     ],
     "want_best":"reliable", "want_pin":"reliable"
   },
@@ -61,9 +61,9 @@
     "name":"latency outlier loses despite perfect quality and tiny price",
     "why":"Slow exceeds 1.5 times the field median; quality cannot bypass that tier.",
     "providers":[
-      {"tag":"steady","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.85,"tau":0.7,"tool_error":0,"json_error":0},
-      {"tag":"runner","input":1.1,"output":4.4,"cache":0.11,"tps":200,"ttft_ms":500,"gpqa":0.85,"tau":0.7,"tool_error":0,"json_error":0},
-      {"tag":"slow","input":0.01,"output":0.04,"cache":0.001,"tps":20,"ttft_ms":8000,"gpqa":1,"tau":1,"tool_error":0,"json_error":0}
+      {"tag":"steady","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.85,"fuzz":0.7,"tool_error":0,"json_error":0},
+      {"tag":"runner","input":1.1,"output":4.4,"cache":0.11,"tps":200,"ttft_ms":500,"gpqa":0.85,"fuzz":0.7,"tool_error":0,"json_error":0},
+      {"tag":"slow","input":0.01,"output":0.04,"cache":0.001,"tps":20,"ttft_ms":8000,"gpqa":1,"fuzz":1,"tool_error":0,"json_error":0}
     ],
     "want_best":"steady", "want_pin":"steady"
   },
@@ -72,8 +72,8 @@
     "why":"Recent API errors disqualify the otherwise best adjusted deal.",
     "incumbent":"quality",
     "providers":[
-      {"tag":"healthy","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.8,"tau":0.7,"tool_error":0,"json_error":0},
-      {"tag":"quality","input":0.5,"output":2,"cache":0.05,"tps":300,"ttft_ms":300,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0,"api_error":0.01}
+      {"tag":"healthy","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.8,"fuzz":0.7,"tool_error":0,"json_error":0},
+      {"tag":"quality","input":0.5,"output":2,"cache":0.05,"tps":300,"ttft_ms":300,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0,"api_error":0.01}
     ],
     "want_best":"healthy", "want_pin":"healthy"
   },
@@ -82,7 +82,7 @@
     "why":"A blocked endpoint cannot become the automatic winner.",
     "providers":[
       {"tag":"healthy","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400},
-      {"tag":"blocked","input":0.5,"output":2,"cache":0.05,"tps":300,"ttft_ms":300,"gpqa":1,"tau":1,"tool_error":0,"json_error":0,"blocked":true}
+      {"tag":"blocked","input":0.5,"output":2,"cache":0.05,"tps":300,"ttft_ms":300,"gpqa":1,"fuzz":1,"tool_error":0,"json_error":0,"blocked":true}
     ],
     "want_best":"healthy", "want_pin":"healthy"
   },
@@ -97,10 +97,10 @@
   },
   {
     "name":"partial quality remains useful",
-    "why":"An available Tau score influences selection even when the other metrics are missing.",
+    "why":"An available Fuzz score influences selection even when the other metrics are missing.",
     "providers":[
       {"tag":"unknown","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400},
-      {"tag":"tau","input":1.01,"output":4.04,"cache":0.101,"tps":200,"ttft_ms":400,"tau":0.85}
+      {"tag":"tau","input":1.01,"output":4.04,"cache":0.101,"tps":200,"ttft_ms":400,"fuzz":0.85}
     ],
     "want_best":"tau", "want_pin":"tau"
   },
@@ -109,8 +109,8 @@
     "why":"At the 15-minute expiry boundary, the cheaper provider wins without a quality adjustment.",
     "quality_age_minutes":15,
     "providers":[
-      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"tau":0.55,"tool_error":2,"json_error":2},
-      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0}
+      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"fuzz":0.55,"tool_error":2,"json_error":2},
+      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0}
     ],
     "want_best":"budget", "want_pin":"budget"
   },
@@ -119,8 +119,8 @@
     "why":"Benchmarking discovers quality as the best deal while retaining the user's budget pin.",
     "manual_pin":"budget",
     "providers":[
-      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"tau":0.55,"tool_error":2,"json_error":2},
-      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"tau":0.85,"tool_error":0,"json_error":0}
+      {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"gpqa":0.75,"fuzz":0.55,"tool_error":2,"json_error":2},
+      {"tag":"quality","input":1.05,"output":4.2,"cache":0.105,"tps":200,"ttft_ms":400,"gpqa":0.95,"fuzz":0.85,"tool_error":0,"json_error":0}
     ],
     "want_best":"quality", "want_pin":"budget"
   },
@@ -128,8 +128,8 @@
     "name":"cache pricing matters for coding traffic",
     "why":"A cache discount beats lower uncached input and output prices for the reference coding request.",
     "providers":[
-      {"tag":"cache","input":1,"output":4,"cache":0.02,"tps":200,"ttft_ms":400,"gpqa":0.9,"tau":0.8,"tool_error":0,"json_error":0},
-      {"tag":"uncached","input":0.4,"output":1.6,"cache":0,"tps":200,"ttft_ms":400,"gpqa":0.9,"tau":0.8,"tool_error":0,"json_error":0}
+      {"tag":"cache","input":1,"output":4,"cache":0.02,"tps":200,"ttft_ms":400,"gpqa":0.9,"fuzz":0.8,"tool_error":0,"json_error":0},
+      {"tag":"uncached","input":0.4,"output":1.6,"cache":0,"tps":200,"ttft_ms":400,"gpqa":0.9,"fuzz":0.8,"tool_error":0,"json_error":0}
     ],
     "want_best":"cache", "want_pin":"cache"
   },
@@ -138,8 +138,8 @@
     "why":"For an observed request without cached tokens, cheaper input and output prices win.",
     "profile":{"prompt":2000,"cached":0,"completion":1000},
     "providers":[
-      {"tag":"cache","input":1,"output":4,"cache":0.02,"tps":200,"ttft_ms":400,"gpqa":0.9,"tau":0.8,"tool_error":0,"json_error":0},
-      {"tag":"uncached","input":0.4,"output":1.6,"cache":0,"tps":200,"ttft_ms":400,"gpqa":0.9,"tau":0.8,"tool_error":0,"json_error":0}
+      {"tag":"cache","input":1,"output":4,"cache":0.02,"tps":200,"ttft_ms":400,"gpqa":0.9,"fuzz":0.8,"tool_error":0,"json_error":0},
+      {"tag":"uncached","input":0.4,"output":1.6,"cache":0,"tps":200,"ttft_ms":400,"gpqa":0.9,"fuzz":0.8,"tool_error":0,"json_error":0}
     ],
     "want_best":"uncached", "want_pin":"uncached"
   },
@@ -148,7 +148,7 @@
     "why":"Incomplete pricing ranks behind a completely priced provider.",
     "providers":[
       {"tag":"complete","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400},
-      {"tag":"incomplete","input":0.1,"output":0,"cache":0.01,"tps":200,"ttft_ms":400,"gpqa":1,"tau":1,"tool_error":0,"json_error":0}
+      {"tag":"incomplete","input":0.1,"output":0,"cache":0.01,"tps":200,"ttft_ms":400,"gpqa":1,"fuzz":1,"tool_error":0,"json_error":0}
     ],
     "want_best":"complete", "want_pin":"complete"
   },
@@ -158,7 +158,7 @@
     "incumbent":"quality",
     "providers":[
       {"tag":"budget","input":1,"output":4,"cache":0.1,"tps":200,"ttft_ms":400,"api_error":0.01},
-      {"tag":"quality","input":0.5,"output":2,"cache":0.05,"tps":300,"ttft_ms":300,"gpqa":1,"tau":1,"tool_error":0,"json_error":0,"api_error":0.02}
+      {"tag":"quality","input":0.5,"output":2,"cache":0.05,"tps":300,"ttft_ms":300,"gpqa":1,"fuzz":1,"tool_error":0,"json_error":0,"api_error":0.02}
     ],
     "want_best":"", "want_pin":""
   },

@@ -188,10 +188,6 @@ func runDashboard(ctx context.Context, cfg config, p *proxy, serverErrors <-chan
 	dashboard.testProvider = func(model, provider string) (providerTestSample, error) {
 		return p.testProvider(model, provider, providerTestRounds)
 	}
-	dashboard.testAllProviders = func(model string, providers []string) []providerTestResult {
-		results, _ := p.benchmarkProviders(model, providers, time.Now().Add(manualBenchmarkGate), false, len(providers))
-		return results
-	}
 	dashboard.defaultProviderProbe = func(model string) (string, error) {
 		return p.probeDefaultProvider(model)
 	}
