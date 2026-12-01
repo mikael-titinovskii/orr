@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,26 +16,46 @@ import (
 )
 
 const (
-	// guardResponseStreamPrime bounds how much of a streamed response is checked
-	// before the first byte reaches the client. It is a prefix gate: streaming is
-	// preserved, and the rest of the response is not re-checked.
-	guardResponseStreamPrime = 8 << 10
-	// guardResponsePrimeBudget bounds how long that prefix may hold the client
-	// back. A plain read to the limit would withhold the first token until the
-	// model had generated the whole prefix, so the budget is what ends the wait
-	// for an ordinary answer; the limit only stops a fast stream earlier.
+	// guardResponseStreamPrime bounds the answer prefix checked before any of a
+	// streamed response reaches the client. The rest of the stream is not checked.
+	// It matches the classifier's own window: a larger prefix would only be read
+	// by the rule rails.
+	guardResponseStreamPrime = 20 << 10
+	// guardResponseStreamPreAnswer bounds the reasoning and protocol bytes that
+	// may be buffered while waiting for that answer prefix to start. It counts
+	// wire bytes, and a reasoning model pays for the same thought repeatedly —
+	// the text beside its structured details, a provider's encrypted signature —
+	// so a bound sized for the judged text alone refused ordinary thinking: both
+	// thinking models this installation uses reached the old 64 KiB bound before
+	// their answer began, on every request.
+	guardResponseStreamPreAnswer = 1 << 20
 	// guardResponseBodyPrime bounds the non-streaming body checked before it is
 	// forwarded. A larger body is checked on its prefix and then forwarded.
 	guardResponseBodyPrime = 8 << 20
 )
 
-// guardResponsePrimeBudget is a variable so a test can shrink the wait; nothing
-// in production changes it.
+// errGuardAnswerLate marks a stream that grew past the pre-answer bound without
+// an answer. It is the gate abandoning this response, not the sidecar failing to
+// answer, so an operator window can waive it while a sidecar error stays fatal.
+var errGuardAnswerLate = errors.New("answer not reached within the pre-answer bound")
+
+// errGuardStreamBlocked ends a passed-through stream at the answer it refused.
+// The bytes before the answer already reached the client, so a refusal has no
+// status line left to answer with: the stream simply stops there.
+var errGuardStreamBlocked = errors.New("guardrails blocked the answer of a streamed response")
+
+// guardResponsePrimeBudget starts when the answer starts. A plain read to the
+// limit would withhold the first token until the model had generated the whole
+// prefix, so the budget ends the wait for an ordinary answer; the limit only
+// stops a fast stream earlier. It is a variable so a test can shrink the wait;
+// nothing in production changes it.
 var guardResponsePrimeBudget = 1500 * time.Millisecond
 
 // guardUpstreamResponse checks a successful upstream response before it reaches
-// the client. It returns blocked with the rail that rejected it, or an error
-// when the sidecar could not answer (fail-closed in block mode).
+// the client. In pass mode the check runs inside the response body instead, after
+// the reasoning has been forwarded. It returns blocked with the rail that
+// rejected it, or an error when the sidecar could not answer (fail-closed in
+// block mode).
 func (p *proxy) guardUpstreamResponse(ctx context.Context, resp *http.Response, record *requestRecord) (bool, string, error) {
 	if p.cfg.Guardrails.Mode != guardrailsModeOn {
 		return false, "", nil
@@ -48,12 +69,27 @@ func (p *proxy) guardUpstreamResponse(ctx context.Context, resp *http.Response, 
 	}
 
 	streaming := isEventStream(resp.Header.Get("Content-Type"))
+	if streaming && p.cfg.Guardrails.Stream == guardrailsStreamPass {
+		// The answer is judged inside the body: the reasoning that precedes it
+		// reaches the client as it arrives, and only the answer prefix waits for
+		// the check. A refusal therefore ends the stream instead of answering with
+		// an HTTP error — the response has already started by then, which is the
+		// price this mode pays for not withholding the thinking.
+		resp.Body = p.newGuardStreamBody(ctx, record, action, resp.Body)
+		return false, "", nil
+	}
 	var prefix []byte
 	var err error
 	if streaming {
-		primed := newPrimedResponseBody(resp.Body, guardResponseStreamPrime)
-		prefix = primed.Prime(guardResponsePrimeBudget)
+		primed := newPrimedResponseBody(resp.Body, guardResponseStreamPrime, guardResponseStreamPreAnswer)
+		prefix, err = primed.Prime(guardResponsePrimeBudget)
 		resp.Body = primed
+		if err != nil {
+			if errors.Is(err, errGuardAnswerLate) {
+				return p.guardResponseUnanswered(record, action, err)
+			}
+			return p.guardResponseFailure(record, "output", action, err)
+		}
 	} else {
 		prefix, err = io.ReadAll(io.LimitReader(resp.Body, guardResponseBodyPrime))
 		resp.Body = prefixedBody{prefix: bytes.NewReader(prefix), rest: resp.Body}
@@ -64,6 +100,14 @@ func (p *proxy) guardUpstreamResponse(ctx context.Context, resp *http.Response, 
 		// hand the client a truncated answer marked successful.
 		return false, "", err
 	}
+	return p.judgeResponsePrefix(ctx, record, prefix, streaming, action)
+}
+
+// judgeResponsePrefix runs the output rails over the bytes a response has
+// produced, and reports whether they must be refused. Both stream modes and the
+// non-streaming path judge through here, so a verdict means the same thing
+// whichever way the bytes were collected.
+func (p *proxy) judgeResponsePrefix(ctx context.Context, record *requestRecord, prefix []byte, streaming bool, action string) (bool, string, error) {
 	if len(prefix) == 0 {
 		return false, "", nil
 	}
@@ -226,6 +270,15 @@ func guardrailUnnamedRail(rail, reason string) string {
 	return "check"
 }
 
+// guardRailUnavailable and guardRailSkipped name the two outcomes that are not
+// rail verdicts: a check that could not answer, and one an operator's allow
+// window waived. The request log reads both, so they are constants rather than
+// repeated strings.
+const (
+	guardRailUnavailable = "check unavailable"
+	guardRailSkipped     = "check skipped"
+)
+
 func (p *proxy) recordGuardVerdict(record *requestRecord, verdict guardrailVerdict, action, sample string) (bool, string) {
 	if verdict.Status != "blocked" {
 		return false, ""
@@ -258,9 +311,34 @@ func (p *proxy) guardResponseFailure(record *requestRecord, phase, action string
 	return false, "", nil
 }
 
+// guardResponseUnanswered handles a stream the gate gave up on before its answer
+// started. Nothing was asked of the rails and the response is intact, but in
+// block mode forwarding it would hand the client an answer nothing judged — so
+// it fails closed, and an operator window from `orr guardrails allow` waives
+// that refusal exactly as it waives a blocked verdict. The skip is recorded, so
+// a window that is hiding checks stays visible in the log.
+func (p *proxy) guardResponseUnanswered(record *requestRecord, action string, err error) (bool, string, error) {
+	// Only a refusal the window is actually suppressing is waived; in observe
+	// mode nothing was going to be refused, so the skip is still reported as the
+	// unavailable check it is.
+	if action == guardrailsActionBlock && p.guardrailsAllowed() {
+		log.Printf("guardrails: output check skipped under the allow window: %v", err)
+		record.GuardPhase = "output"
+		record.GuardRail = guardRailSkipped
+		record.GuardSkipped = true
+		return false, "", nil
+	}
+	log.Printf("guardrails: output check failed: %v", err)
+	logGuardrailUnavailable(record, "output")
+	if action == guardrailsActionBlock {
+		return false, "", err
+	}
+	return false, "", nil
+}
+
 func logGuardrailUnavailable(record *requestRecord, phase string) {
 	record.GuardPhase = phase
-	record.GuardRail = "check unavailable"
+	record.GuardRail = guardRailUnavailable
 	record.GuardUnavailable = true
 }
 
@@ -269,16 +347,18 @@ func logGuardrailUnavailable(record *requestRecord, phase string) {
 // which a client renders as text rather than executes. Checking them would block
 // ordinary answers while protecting nothing.
 func responseGuardText(body []byte, streaming bool) string {
+	// stripCode renders an empty text as a newline, and a response with nothing
+	// to judge must not become a check of one.
 	if streaming {
-		return stripCode(streamGuardText(body))
+		return strings.TrimSpace(stripCode(streamGuardText(body)))
 	}
 	var value any
 	if err := json.Unmarshal(body, &value); err != nil {
-		return stripCode(string(body))
+		return strings.TrimSpace(stripCode(string(body)))
 	}
 	var builder strings.Builder
 	collectResponseText(value, &builder, 0, true)
-	return stripCode(builder.String())
+	return strings.TrimSpace(stripCode(builder.String()))
 }
 
 // streamGuardText rebuilds the text of an SSE prefix from its data payloads.
@@ -318,6 +398,8 @@ func streamGuardText(body []byte) string {
 // benign thinking that passes on its own was blocked once the frame metadata was
 // interleaved with it.
 //
+// The model's thinking is left out as well, see isReasoningKey.
+//
 // A completed message keeps its fields on separate lines so that two of them
 // cannot be read as one run of text; streamed deltas are consecutive pieces of
 // one answer and are joined.
@@ -336,30 +418,16 @@ func collectResponseText(value any, builder *strings.Builder, depth int, separat
 			collectResponseText(item, builder, depth+1, separate)
 		}
 	case map[string]any:
-		if isToolCallValue(typed) {
+		if isToolCallValue(typed) || isReasoningValue(typed) {
 			return
 		}
 		for _, key := range sortedKeys(typed) {
-			if isProtocolKey(key) {
-				continue
-			}
-			// A reasoning block is repeated as structured details beside the
-			// reasoning field; reading both would halve the window's reach.
-			if key == "reasoning_details" && hasText(typed, "reasoning", "reasoning_content") {
+			if isProtocolKey(key) || isReasoningKey(key) {
 				continue
 			}
 			collectResponseText(typed[key], builder, depth+1, separate)
 		}
 	}
-}
-
-func hasText(value map[string]any, keys ...string) bool {
-	for _, key := range keys {
-		if text, ok := value[key].(string); ok && text != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // sortedKeys keeps field order stable: map iteration is randomised, so a frame's
@@ -401,6 +469,33 @@ func isProtocolKey(key string) bool {
 func isToolCallValue(value map[string]any) bool {
 	kind, _ := value["type"].(string)
 	return kind == "tool_use" || kind == "function_call"
+}
+
+// isReasoningKey reports the fields that carry a model's thinking. The output
+// rails judge the answer a client acts on, not the deliberation behind it: the
+// classifier keys on phrasing, and it reads ordinary reasoning as an injected
+// instruction set — measured on this installation, "The log shows errors about a
+// file" scored 0.989 malicious, and real deliberation about a task is longer
+// than that. A false positive there costs a whole response, while the answer a
+// reader could be told to execute or paste is still checked, as are the
+// deterministic rails that look for rendered markup and shell payloads.
+func isReasoningKey(key string) bool {
+	switch key {
+	case "reasoning", "reasoning_content", "reasoning_details", "thinking":
+		return true
+	}
+	return false
+}
+
+// isReasoningValue reports a payload whose whole content is reasoning rather
+// than a named field: a Responses API reasoning item or one of its streamed
+// events, and Anthropic's redacted_thinking block, whose encrypted data is not
+// text at all. Their text sits under fields this filter would otherwise read —
+// a delta, a summary's text, an opaque data blob.
+func isReasoningValue(value map[string]any) bool {
+	kind, _ := value["type"].(string)
+	return kind == "reasoning" || kind == "redacted_thinking" ||
+		strings.HasPrefix(kind, "response.reasoning_")
 }
 
 // stripCode removes fenced blocks, inline spans, and everything after an
@@ -700,52 +795,132 @@ func (b prefixedBody) Close() error {
 }
 
 // primedResponseBody reads a live stream in the background while the gate looks
-// at its beginning. Reading the prefix inline would hold the client until the
-// model had generated all of it; here Prime takes whatever arrived within its
-// budget, and the stream resumes from exactly that point — nothing is dropped
-// and nothing is buffered twice.
+// at its answer prefix. Prime waits for actual answer text or a tool call, not
+// merely reasoning, and the stream then resumes from its first byte — nothing is
+// dropped and nothing is buffered twice.
 type primedResponseBody struct {
-	mu   sync.Mutex
-	buf  []byte
-	off  int
-	done bool
-	wake chan struct{}
-	rest io.ReadCloser
+	mu       sync.Mutex
+	buf      []byte
+	off      int
+	answerAt int
+	done     bool
+	primeErr error
+	wake     chan struct{}
+	rest     io.ReadCloser
 }
 
-func newPrimedResponseBody(rest io.ReadCloser, limit int) *primedResponseBody {
-	body := &primedResponseBody{rest: rest, wake: make(chan struct{}, 1)}
-	go body.fill(limit)
+func newPrimedResponseBody(rest io.ReadCloser, answerLimit, preAnswerLimit int) *primedResponseBody {
+	body := &primedResponseBody{answerAt: -1, rest: rest, wake: make(chan struct{}, 1)}
+	go body.fill(answerLimit, preAnswerLimit)
 	return body
 }
 
-// fill reads until the prefix limit or the end of the stream, then stops and
-// leaves the rest of the body to Read.
-func (b *primedResponseBody) fill(limit int) {
+// fill reads until the answer-prefix limit or the end of the stream, then stops
+// and leaves the rest of the body to Read. Before an answer starts, a separate
+// limit keeps an endless reasoning stream from growing the buffer without bound.
+func (b *primedResponseBody) fill(answerLimit, preAnswerLimit int) {
 	chunk := make([]byte, 32<<10)
+	var pending []byte
+	total := 0
+	answerAt := -1
 	for {
-		n, err := b.rest.Read(chunk)
+		limit := preAnswerLimit
+		if answerAt >= 0 {
+			limit = answerAt + answerLimit
+		}
+		readInto := chunk
+		if remaining := limit - total; remaining < len(readInto) {
+			readInto = readInto[:remaining]
+		}
+		n, err := b.rest.Read(readInto)
 		if n > 0 {
+			total += n
+			if answerAt < 0 {
+				pending = append(pending, chunk[:n]...)
+				at, consumed, found := findStreamAnswer(pending, false)
+				if found {
+					answerAt = total - len(pending) + at
+					pending = nil
+				} else if consumed > 0 {
+					copy(pending, pending[consumed:])
+					pending = pending[:len(pending)-consumed]
+				}
+			}
 			b.mu.Lock()
 			b.buf = append(b.buf, chunk[:n]...)
-			reached := len(b.buf) >= limit
+			b.answerAt = answerAt
 			b.mu.Unlock()
 			b.signal()
-			if reached {
-				b.finish()
+			if answerAt >= 0 && total >= answerAt+answerLimit {
+				b.finish(nil)
+				return
+			}
+			if answerAt < 0 && total >= preAnswerLimit {
+				b.finish(fmt.Errorf("stream produced %d bytes without a complete answer or tool-call frame: %w", preAnswerLimit, errGuardAnswerLate))
 				return
 			}
 		}
 		if err != nil {
-			b.finish()
+			if answerAt < 0 && len(pending) > 0 {
+				at, _, found := findStreamAnswer(pending, true)
+				if found {
+					answerAt = total - len(pending) + at
+					b.mu.Lock()
+					b.answerAt = answerAt
+					b.mu.Unlock()
+				}
+			}
+			b.finish(nil)
 			return
 		}
 	}
 }
 
-func (b *primedResponseBody) finish() {
+// findStreamAnswer scans complete SSE lines and leaves an incomplete line for
+// the next read. Its answer offset is relative to the supplied pending bytes;
+// consumed is the prefix that can be discarded when no answer was found.
+func findStreamAnswer(pending []byte, final bool) (answerAt, consumed int, found bool) {
+	for start := 0; start < len(pending); {
+		relativeEnd := bytes.IndexByte(pending[start:], '\n')
+		end, next := len(pending), len(pending)
+		if relativeEnd < 0 {
+			if !final {
+				return 0, start, false
+			}
+		} else {
+			end = start + relativeEnd
+			next = end + 1
+		}
+		if streamAnswerLine(pending[start:end]) {
+			return start, next, true
+		}
+		start = next
+	}
+	return 0, len(pending), false
+}
+
+func streamAnswerLine(line []byte) bool {
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	if !ok {
+		return false
+	}
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return false
+	}
+	var value any
+	if err := json.Unmarshal(payload, &value); err != nil {
+		return false
+	}
+	var builder strings.Builder
+	collectResponseText(value, &builder, 0, false)
+	return strings.TrimSpace(builder.String()) != "" || len(streamToolCalls(line)) > 0
+}
+
+func (b *primedResponseBody) finish(err error) {
 	b.mu.Lock()
 	b.done = true
+	b.primeErr = err
 	b.mu.Unlock()
 	b.signal()
 }
@@ -759,15 +934,18 @@ func (b *primedResponseBody) signal() {
 
 // Prime returns the bytes the gate checks. They stay in the buffer: a response
 // that passes is forwarded from its first byte, so priming must not consume it.
-// The first bytes are awaited without a deadline — the client is waiting for
-// exactly those bytes anyway, and returning empty would skip the check — and
-// the budget then bounds how much more may be gathered.
-func (b *primedResponseBody) Prime(budget time.Duration) []byte {
+// Reasoning is awaited without a time budget; the budget starts only when answer
+// text or a tool call arrives. Ending the response needs no answer check, while
+// reaching the pre-answer limit makes the gate unavailable instead of opening it.
+func (b *primedResponseBody) Prime(budget time.Duration) ([]byte, error) {
 	for {
 		b.mu.Lock()
-		done, size := b.done, len(b.buf)
+		done, answered := b.done, b.answerAt >= 0
 		b.mu.Unlock()
-		if done || size > 0 {
+		if done {
+			return b.result()
+		}
+		if answered {
 			break
 		}
 		<-b.wake
@@ -779,21 +957,20 @@ func (b *primedResponseBody) Prime(budget time.Duration) []byte {
 		done := b.done
 		b.mu.Unlock()
 		if done {
-			break
+			return b.result()
 		}
 		select {
 		case <-b.wake:
 		case <-timer.C:
-			return b.snapshot()
+			return b.result()
 		}
 	}
-	return b.snapshot()
 }
 
-func (b *primedResponseBody) snapshot() []byte {
+func (b *primedResponseBody) result() ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return append([]byte(nil), b.buf...)
+	return append([]byte(nil), b.buf...), b.primeErr
 }
 
 func (b *primedResponseBody) Read(p []byte) (int, error) {
@@ -816,6 +993,165 @@ func (b *primedResponseBody) Read(p []byte) (int, error) {
 
 func (b *primedResponseBody) Close() error {
 	return b.rest.Close()
+}
+
+// guardStreamBody forwards a streamed response while it waits for the answer to
+// start, and holds only the answer prefix for the output check. Holding the
+// reasoning bought nothing: it is never judged, and a byte bound on it refused
+// ordinary long thoughts. What the pass gives up is the clean refusal — the
+// response has started before the check runs, so a refused answer ends the
+// stream instead of answering with an HTTP error.
+type guardStreamBody struct {
+	p      *proxy
+	ctx    context.Context
+	record *requestRecord
+	action string
+	rest   io.ReadCloser
+
+	pending  []byte // read from rest, not yet handed to the caller
+	held     []byte // the answer prefix, withheld while it is checked
+	out      []byte // bytes ready for the next Read
+	answered bool
+	checked  bool
+	tail     *primedResponseBody
+	err      error
+}
+
+func (p *proxy) newGuardStreamBody(ctx context.Context, record *requestRecord, action string, rest io.ReadCloser) *guardStreamBody {
+	return &guardStreamBody{p: p, ctx: ctx, record: record, action: action, rest: rest}
+}
+
+func (b *guardStreamBody) Read(p []byte) (int, error) {
+	for {
+		if len(b.out) > 0 {
+			n := copy(p, b.out)
+			b.out = b.out[n:]
+			return n, nil
+		}
+		if b.err != nil {
+			return 0, b.err
+		}
+		if b.tail != nil {
+			return b.tail.Read(p)
+		}
+		if b.answered {
+			if !b.checked {
+				b.check()
+			}
+			continue
+		}
+		if err := b.fill(); err != nil {
+			b.err = err
+		}
+	}
+}
+
+// fill reads one chunk and either releases the pre-answer bytes it carries or
+// moves the answer prefix into held. A partial SSE line stays pending: the
+// answer marker is a whole line, so the boundary cannot be found inside one.
+func (b *guardStreamBody) fill() error {
+	chunk := make([]byte, 32<<10)
+	n, err := b.rest.Read(chunk)
+	if n > 0 {
+		b.pending = append(b.pending, chunk[:n]...)
+		at, consumed, found := findStreamAnswer(b.pending, false)
+		if found {
+			b.hold(at)
+			return nil
+		}
+		b.out = b.pending[:consumed]
+		b.pending = append([]byte(nil), b.pending[consumed:]...)
+		return nil
+	}
+	if err == nil {
+		return nil
+	}
+	if err == io.EOF && len(b.pending) > 0 {
+		// The last line may never get its newline, so it is scanned as complete
+		// before the remainder is released.
+		at, _, found := findStreamAnswer(b.pending, true)
+		if found {
+			b.hold(at)
+			return nil
+		}
+		b.out, b.pending = b.pending, nil
+	}
+	return err
+}
+
+// hold splits pending at the answer start: everything before it is released,
+// everything from it on waits for the check.
+func (b *guardStreamBody) hold(at int) {
+	b.out = b.pending[:at]
+	b.held = append([]byte(nil), b.pending[at:]...)
+	b.pending = nil
+	b.answered = true
+}
+
+// check collects the answer prefix, runs the output rails over it, and either
+// releases it — tail then serves the held bytes and the rest of the stream — or
+// ends the response. A sidecar that cannot answer is fatal in block mode exactly
+// as it is when nothing has been forwarded yet.
+func (b *guardStreamBody) check() {
+	tail := newAnsweredResponseBody(b.held, b.rest, guardResponseStreamPrime)
+	prefix, _ := tail.Prime(guardResponsePrimeBudget)
+	if len(prefix) > guardResponseStreamPrime {
+		// A chunk can carry more than the answer-prefix limit; the check judges no
+		// more than it would have with the gate's own window.
+		prefix = prefix[:guardResponseStreamPrime]
+	}
+	blocked, _, err := b.p.judgeResponsePrefix(b.ctx, b.record, prefix, true, b.action)
+	switch {
+	case err != nil:
+		b.err = err
+	case blocked:
+		b.err = errGuardStreamBlocked
+	default:
+		b.tail = tail
+	}
+	b.checked = true
+}
+
+func (b *guardStreamBody) Close() error {
+	return b.rest.Close()
+}
+
+// newAnsweredResponseBody serves prefix and then rest, and stops reading once it
+// holds as much of the stream after the prefix as the answer-prefix limit allows.
+// Prime then waits for its budget exactly as it does for a stream whose answer it
+// still had to find.
+func newAnsweredResponseBody(prefix []byte, rest io.ReadCloser, limit int) *primedResponseBody {
+	body := &primedResponseBody{answerAt: 0, rest: rest, wake: make(chan struct{}, 1), buf: append([]byte(nil), prefix...)}
+	go body.fillPrefix(limit)
+	return body
+}
+
+func (b *primedResponseBody) fillPrefix(limit int) {
+	chunk := make([]byte, 32<<10)
+	for {
+		b.mu.Lock()
+		have := len(b.buf)
+		b.mu.Unlock()
+		if have >= limit {
+			b.finish(nil)
+			return
+		}
+		readInto := chunk
+		if remaining := limit - have; remaining < len(readInto) {
+			readInto = readInto[:remaining]
+		}
+		n, err := b.rest.Read(readInto)
+		if n > 0 {
+			b.mu.Lock()
+			b.buf = append(b.buf, chunk[:n]...)
+			b.mu.Unlock()
+			b.signal()
+		}
+		if err != nil {
+			b.finish(nil)
+			return
+		}
+	}
 }
 
 // sentinel

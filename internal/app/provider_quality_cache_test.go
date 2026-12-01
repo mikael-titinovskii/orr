@@ -17,7 +17,7 @@ func qualityCacheTestResponse(req *http.Request) *http.Response {
 	case "/api/frontend/v1/stats/endpoint":
 		return response(200, `{"data":[{"id":"endpoint","provider_slug":"provider","model_variant_slug":"author/model"}]}`)
 	case "/api/frontend/v1/stats/benchmark-scores":
-		return response(200, `{"data":{"scores":[{"endpoint_id":"endpoint","benchmark_type":"gpqa_diamond","score":0.9}]}}`)
+		return response(200, `{"data":{"scores":[{"endpoint_id":"endpoint","benchmark_type":"gpqa_diamond_unsat","score":0.9}]}}`)
 	default:
 		return response(200, `{"data":[{"y":{"endpoint":0}}]}`)
 	}

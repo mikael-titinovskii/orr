@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -47,10 +48,22 @@ const (
 	guardrailsActionObserve = "observe"
 	guardrailsActionBlock   = "block"
 
+	// guardrailsStreamPass forwards the thinking a streamed response produces
+	// before its answer and holds only the answer prefix for the check.
+	// guardrailsStreamHold buffers everything before the answer, so a refusal is a
+	// clean HTTP error rather than a truncated stream.
+	guardrailsStreamPass = "pass"
+	guardrailsStreamHold = "hold"
+
 	defaultGuardrailsPort   = 8765
 	guardrailsConfigID      = "orr"
 	guardrailsHealthTimeout = 45 * time.Second
 	guardrailsStopGrace     = 5 * time.Second
+	// guardrailsLeftoverGrace is how long a sidecar from an earlier run gets to
+	// exit before it is killed. It is shorter than a clean stop: nothing of ours
+	// is in flight, and on Windows a graceful taskkill does not reach a console
+	// Python process at all, so the wait would only delay startup.
+	guardrailsLeftoverGrace = 2 * time.Second
 	guardrailsMaxRestarts   = 5
 	guardrailsStableUptime  = time.Minute
 
@@ -66,6 +79,12 @@ const (
 	// uses. The CPU index publishes the same version for Linux, Windows and
 	// macOS, so every install uses it.
 	guardrailsTorchCPUIndex = "https://download.pytorch.org/whl/cpu"
+
+	// guardrailsIdentityPath is where a sidecar says which process it is. A health
+	// probe alone cannot tell the child just started from a leftover of an earlier
+	// run, and the supervisor once reported a recovery while its own child was
+	// dying on the bind.
+	guardrailsIdentityPath = "/orr/identity"
 
 	// guardrailModelTimeHeader carries Prompt Guard's own share of a check, in
 	// milliseconds, measured inside the sidecar. Without it the proxy can time a
@@ -90,8 +109,13 @@ var guardrailsHealthWait = guardrailsHealthTimeout
 // Action governs traffic: off skips checks, observe records verdicts without
 // changing the response, block refuses a request the sidecar rejects.
 type guardrailsConfig struct {
-	Mode    string
-	Action  string
+	Mode   string
+	Action string
+	// Stream is how a streamed response meets the output check: pass forwards the
+	// reasoning that precedes the answer and withholds only the answer prefix,
+	// hold buffers everything until the answer starts. An empty value is hold, so
+	// a config built without it keeps the pre-check forwarding guarantee.
+	Stream  string
 	URL     string
 	Port    int
 	Home    string
@@ -100,7 +124,7 @@ type guardrailsConfig struct {
 }
 
 func defaultGuardrailsConfig() guardrailsConfig {
-	return guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, Port: defaultGuardrailsPort}
+	return guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, Stream: guardrailsStreamPass, Port: defaultGuardrailsPort}
 }
 
 // parseGuardrailsConfig reads the guardrails settings shared by serve and the
@@ -123,6 +147,15 @@ func parseGuardrailsConfig(value func(string) string) (guardrailsConfig, error) 
 			cfg.Action = action
 		default:
 			return guardrailsConfig{}, fmt.Errorf("parse ORR_GUARDRAILS_ACTION: must be %s, %s, or %s", guardrailsActionOff, guardrailsActionObserve, guardrailsActionBlock)
+		}
+	}
+	if raw := strings.TrimSpace(value("ORR_GUARDRAILS_STREAM")); raw != "" {
+		stream := strings.ToLower(raw)
+		switch stream {
+		case guardrailsStreamPass, guardrailsStreamHold:
+			cfg.Stream = stream
+		default:
+			return guardrailsConfig{}, fmt.Errorf("parse ORR_GUARDRAILS_STREAM: must be %s or %s", guardrailsStreamPass, guardrailsStreamHold)
 		}
 	}
 	if raw := strings.TrimSpace(value("ORR_GUARDRAILS_PORT")); raw != "" {
@@ -175,6 +208,15 @@ func (g guardrailsConfig) validate() error {
 	}
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("ORR_GUARDRAILS_PORT must be a port between 1 and 65535")
+	}
+	stream := g.Stream
+	if stream == "" {
+		stream = guardrailsStreamHold
+	}
+	switch stream {
+	case guardrailsStreamPass, guardrailsStreamHold:
+	default:
+		return fmt.Errorf("ORR_GUARDRAILS_STREAM must be %s or %s", guardrailsStreamPass, guardrailsStreamHold)
 	}
 	if g.URL != "" {
 		u, err := url.Parse(g.URL)
@@ -617,9 +659,9 @@ func supportedPythonVersion(version string) bool {
 }
 
 // writeGuardrailsAssets installs the policy, requirements, and runner. The
-// policy is the operator's to edit, so an edited one survives an update; an
-// untouched one follows the shipped default, and a changed default is left
-// beside an edited policy as config.yml.new.
+// policy is managed by orr: the shipped default is authoritative, and a local
+// difference is replaced on the next serve or upgrade. That keeps every
+// installation on the same rails while this setting is not operator-editable.
 func writeGuardrailsAssets(dir string, force, withClassifier bool, logf func(string, ...any)) error {
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -631,63 +673,28 @@ func writeGuardrailsAssets(dir string, force, withClassifier bool, logf func(str
 	shipped := guardrailsPolicy(withClassifier)
 	stampPath := guardrailsPolicyStampPath(dir)
 	defaultHash := guardrailsHash(shipped)
-	installedHash, _ := os.ReadFile(stampPath)
-	installed := strings.TrimSpace(string(installedHash))
 	current, currentErr := os.ReadFile(policy)
 	switch {
 	case force || errors.Is(currentErr, os.ErrNotExist):
 		if err := os.WriteFile(policy, shipped, 0o644); err != nil {
 			return err
 		}
-		if err := os.WriteFile(stampPath, []byte(defaultHash+"\n"), 0o644); err != nil {
-			return err
-		}
 	case currentErr != nil:
 		return currentErr
-	default:
-		if installed == "" {
-			// An installation from before the stamp existed: adopt the file as
-			// untouched when it matches either shipped variant, so switching the
-			// classifier on or off is not mistaken for an operator edit.
-			matches := guardrailsPolicyContent(current) == guardrailsPolicyContent(guardrailsPolicy(false)) ||
-				guardrailsPolicyContent(current) == guardrailsPolicyContent(guardrailsPolicy(true))
-			if matches {
-				// The current hash, so the untouched branch below rewrites the file
-				// to the rendered default and the formatting stops mattering.
-				installed = guardrailsHash(current)
-			} else {
-				installed = "custom"
-			}
-			if err := os.WriteFile(stampPath, []byte(installed+"\n"), 0o644); err != nil {
-				return err
-			}
+	case !bytes.Equal(current, shipped):
+		if err := os.WriteFile(policy, shipped, 0o644); err != nil {
+			return err
 		}
-		if guardrailsHash(current) == installed {
-			// Untouched, so a newer shipped default may replace it.
-			if installed != defaultHash {
-				if err := os.WriteFile(policy, shipped, 0o644); err != nil {
-					return err
-				}
-				if err := os.WriteFile(stampPath, []byte(defaultHash+"\n"), 0o644); err != nil {
-					return err
-				}
-				logf("policy updated to the shipped default")
-			}
-		} else if guardrailsHash(current) == defaultHash {
-			// The operator adopted the shipped default by copying it over an edited
-			// policy. Re-key the stamp, or the file is treated as edited forever and
-			// the adopted default stops following later shipped ones.
-			if err := os.WriteFile(stampPath, []byte(defaultHash+"\n"), 0o644); err != nil {
-				return err
-			}
-		} else if installed != defaultHash {
-			// Edited and the shipped default moved: keep the edit and leave the
-			// new default beside it, rather than discarding either.
-			updated := policy + ".new"
-			if err := os.WriteFile(updated, shipped, 0o644); err != nil {
-				return err
-			}
-			logf("the shipped policy changed; review %s (the edited policy was kept)", updated)
+		logf("policy replaced with the shipped managed default")
+	}
+	// Older builds left these beside the policy. A managed policy has nothing to
+	// merge, so clear the misleading leftovers.
+	_ = os.Remove(policy + ".new")
+	_ = os.Remove(policy + ".migrations")
+	stamp, _ := os.ReadFile(stampPath)
+	if strings.TrimSpace(string(stamp)) != defaultHash {
+		if err := os.WriteFile(stampPath, []byte(defaultHash+"\n"), 0o644); err != nil {
+			return err
 		}
 	}
 	if err := writeGuardrailsFile(filepath.Join(dir, "requirements.txt"), guardrailsRequirements); err != nil {
@@ -748,9 +755,8 @@ func guardrailsPolicyStampPath(dir string) string {
 	return filepath.Join(dir, "policy.stamp")
 }
 
-// guardrailsPolicyContent drops comments and blank lines so a documentation
-// change in the shipped default is not mistaken for an operator edit when an
-// older installation is adopted.
+// guardrailsPolicyContent drops comments and blank lines so formatting drift in
+// an otherwise managed policy is still reported as the shipped default.
 func guardrailsPolicyContent(data []byte) string {
 	var content strings.Builder
 	for _, line := range strings.Split(string(data), "\n") {
@@ -803,9 +809,7 @@ func guardrailsPolicyState(dir string) string {
 // guardrailsDependenciesState reports whether the installed requirements match
 // what an install would put there now. It asks the same question the installer
 // asks — whether the classifier is enabled for this installation — rather than
-// reading the policy: deleting the classifier rails is the documented way to
-// turn the model off, and that leaves the token, and so the installed
-// requirements, unchanged.
+// reading the managed policy, which cannot be edited to turn the rail off.
 func guardrailsDependenciesState(settings guardrailsConfig, dir string) string {
 	stamp, err := os.ReadFile(filepath.Join(dir, "requirements.stamp"))
 	if err != nil {
@@ -871,6 +875,11 @@ func runGuardrailsStatus(settings guardrailsConfig, full bool, output io.Writer)
 		action = guardrailsActionBlock
 	}
 	fmt.Fprintf(output, "action: %s\n", action)
+	stream := settings.Stream
+	if stream == "" {
+		stream = guardrailsStreamHold
+	}
+	fmt.Fprintf(output, "stream: %s\n", stream)
 	if settings.URL != "" {
 		fmt.Fprintf(output, "endpoint: %s (external)\n", settings.URL)
 	} else {
@@ -921,6 +930,10 @@ type guardrailsSidecar struct {
 	dir      string
 	python   string
 	logf     func(string, ...any)
+	// token names this child on the port. A leftover sidecar from an earlier run
+	// answers /healthz exactly as this one does, and a supervisor that accepted
+	// that answer reported a recovery while its own child died on the bind.
+	token string
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
@@ -945,7 +958,7 @@ func startGuardrailsSidecar(parent context.Context, settings guardrailsConfig, l
 		return nil, nil
 	}
 	if settings.URL != "" {
-		if err := waitForGuardrails(parent, settings.URL, guardrailsHealthWait); err != nil {
+		if err := waitForGuardrails(parent, settings.URL, guardrailsHealthWait, ""); err != nil {
 			return nil, fmt.Errorf("guardrails endpoint %s is not healthy: %w", settings.URL, err)
 		}
 		logf("guardrails: using external endpoint %s", settings.URL)
@@ -972,8 +985,21 @@ func startGuardrailsSidecar(parent context.Context, settings guardrailsConfig, l
 		dir:      dir,
 		python:   python,
 		logf:     logf,
+		token:    newGuardrailsToken(),
 		cancel:   cancel,
 		done:     make(chan struct{}),
+	}
+	if err := clearGuardrailsPort(runCtx, settings.url(), logf); err != nil {
+		cancel()
+		return nil, err
+	}
+	// A sidecar from a build that predates the identity endpoint cannot be
+	// identified or stopped, and it is exactly what a proxy killed uncleanly
+	// leaves behind. Using it keeps the installation working; refusing here would
+	// turn that stale process into a startup failure.
+	if adoptGuardrailsListener(runCtx, settings.url(), logf) {
+		cancel()
+		return nil, nil
 	}
 	logf("guardrails: starting sidecar on %s", settings.url())
 	cmd, err := sidecar.spawn(runCtx)
@@ -981,7 +1007,7 @@ func startGuardrailsSidecar(parent context.Context, settings guardrailsConfig, l
 		cancel()
 		return nil, fmt.Errorf("start guardrails sidecar: %w", err)
 	}
-	if err := waitForGuardrails(runCtx, settings.url(), guardrailsHealthWait); err != nil {
+	if err := waitForGuardrails(runCtx, settings.url(), guardrailsHealthWait, sidecar.token); err != nil {
 		terminateGuardrailsChild(cmd)
 		cancel()
 		return nil, fmt.Errorf("guardrails sidecar did not become healthy: %w", err)
@@ -998,6 +1024,7 @@ func (s *guardrailsSidecar) spawn(ctx context.Context) (*exec.Cmd, error) {
 		"ORR_GUARDRAILS_CONFIG="+filepath.Join(s.dir, "configs", guardrailsConfigID),
 		"ORR_GUARDRAILS_CONFIG_ID="+guardrailsConfigID,
 		"ORR_GUARDRAILS_PORT="+strconv.Itoa(s.settings.Port),
+		"ORR_GUARDRAILS_TOKEN="+s.token,
 		"NEMO_GUARDRAILS_IORAILS_ENGINE=1",
 		"NEMO_GUARDRAILS_DISABLE_CHAT_UI=true",
 		"PYTHONUNBUFFERED=1",
@@ -1084,6 +1111,11 @@ func (s *guardrailsSidecar) supervise(ctx context.Context, cmd *exec.Cmd) {
 		if backoff < 30*time.Second {
 			backoff *= 2
 		}
+		// A child that died on the bind leaves the port to whatever held it, and
+		// respawning into that is the loop this reports rather than repeats.
+		if clearErr := clearGuardrailsPort(ctx, s.settings.url(), s.logf); clearErr != nil {
+			s.logf("guardrails: %v", clearErr)
+		}
 		next, startErr := s.spawn(ctx)
 		if startErr != nil {
 			s.logf("guardrails: restart failed: %v", startErr)
@@ -1091,7 +1123,7 @@ func (s *guardrailsSidecar) supervise(ctx context.Context, cmd *exec.Cmd) {
 			continue
 		}
 		cmd = next
-		if healthErr := waitForGuardrails(ctx, s.settings.url(), guardrailsHealthWait); healthErr != nil {
+		if healthErr := waitForGuardrails(ctx, s.settings.url(), guardrailsHealthWait, s.token); healthErr != nil {
 			s.logf("guardrails: restarted sidecar is not healthy: %v", healthErr)
 			terminateGuardrailsChild(cmd)
 			started = time.Now()
@@ -1129,7 +1161,32 @@ func (s *guardrailsSidecar) Stop() {
 	}
 }
 
-func waitForGuardrails(ctx context.Context, baseURL string, timeout time.Duration) error {
+// adoptGuardrailsListener reports whether a sidecar this build cannot identify
+// is already serving the port, and logs that it is being used. Such a process
+// predates the identity endpoint: it is a leftover from an earlier orr, or a
+// hand-started serve.py. orr does not stop a process it cannot identify, and
+// refusing to start over it would turn a stale sidecar into an outage.
+func adoptGuardrailsListener(ctx context.Context, baseURL string, logf func(string, ...any)) bool {
+	client := &http.Client{Timeout: time.Second}
+	if _, identified := guardrailsIdentityOf(ctx, client, baseURL); identified {
+		return false
+	}
+	resp, err := client.Get(baseURL + "/healthz")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	// NeMo's health route answers `{"status":"pass"}` as application/health+json;
+	// an unrelated program that happens to answer 200 on the port is not adopted.
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "health+json") {
+		return false
+	}
+	logf("guardrails: %s is served by a sidecar that does not identify itself (an earlier orr left it running); using it unsupervised — stop that `serve.py` process to have this build start its own", baseURL)
+	return true
+}
+
+func waitForGuardrails(ctx context.Context, baseURL string, timeout time.Duration, token string) error {
 	client := &http.Client{Timeout: 2 * time.Second}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
@@ -1137,20 +1194,13 @@ func waitForGuardrails(ctx context.Context, baseURL string, timeout time.Duratio
 	defer ticker.Stop()
 	var last error
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/healthz", nil)
-		if err != nil {
-			return err
+		ready, retry, err := guardrailsProbe(ctx, client, baseURL, token)
+		if ready {
+			return nil
 		}
-		resp, requestErr := client.Do(req)
-		if requestErr == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-			last = fmt.Errorf("health check returned %s", resp.Status)
-		} else {
-			last = requestErr
+		last = err
+		if !retry {
+			return err
 		}
 		select {
 		case <-ctx.Done():
@@ -1160,6 +1210,126 @@ func waitForGuardrails(ctx context.Context, baseURL string, timeout time.Duratio
 		case <-ticker.C:
 		}
 	}
+}
+
+// guardrailsProbe reports whether the endpoint is ready, and whether waiting can
+// change the answer. A listener that is not the child just started never becomes
+// it, so that answer is final; a port nobody has bound yet is worth waiting for.
+func guardrailsProbe(ctx context.Context, client *http.Client, baseURL, token string) (ready, retry bool, err error) {
+	if holder, identified := guardrailsIdentityOf(ctx, client, baseURL); identified {
+		if token == "" || holder.Token == token {
+			return true, false, nil
+		}
+		// The endpoint answers as a sidecar, but not as this child: a leftover
+		// from an earlier run still owns the port, and this process cannot serve
+		// it. Waiting would only repeat the bind failure.
+		return false, false, fmt.Errorf("%s is served by sidecar pid %d from an earlier run; stop it or set ORR_GUARDRAILS_PORT", baseURL, holder.PID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/healthz", nil)
+	if err != nil {
+		return false, false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, true, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, true, fmt.Errorf("health check returned %s", resp.Status)
+	}
+	if token != "" {
+		// NeMo's health route answers as soon as uvicorn is up, and a leftover
+		// serve.py answers it too. Without the identity it is not this child, and
+		// accepting it is how a crash loop came to log a recovery.
+		return false, false, fmt.Errorf("%s answers /healthz but does not identify itself; a process that is not this orr's sidecar holds the port", baseURL)
+	}
+	return true, false, nil
+}
+
+// guardrailsIdentity is what a running sidecar says about itself.
+type guardrailsIdentity struct {
+	PID   int    `json:"pid"`
+	Token string `json:"token"`
+}
+
+func guardrailsIdentityOf(ctx context.Context, client *http.Client, baseURL string) (guardrailsIdentity, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+guardrailsIdentityPath, nil)
+	if err != nil {
+		return guardrailsIdentity{}, false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return guardrailsIdentity{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return guardrailsIdentity{}, false
+	}
+	var identity guardrailsIdentity
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&identity); err != nil {
+		return guardrailsIdentity{}, false
+	}
+	return identity, true
+}
+
+// clearGuardrailsPort stops a sidecar an earlier run left behind on the port.
+// The supervisor starts its own child, so a listener that already answers as a
+// sidecar is not a service to reuse: it runs the serve.py and policy of whatever
+// build started it, and it is what makes the new child exit on the bind.
+// A listener that cannot identify itself is left alone — orr does not stop a
+// process it did not start — and the health wait reports the conflict.
+func clearGuardrailsPort(ctx context.Context, baseURL string, logf func(string, ...any)) error {
+	client := &http.Client{Timeout: time.Second}
+	holder, identified := guardrailsIdentityOf(ctx, client, baseURL)
+	if !identified {
+		return nil
+	}
+	if holder.PID <= 0 {
+		return fmt.Errorf("%s is held by an identified sidecar that reports no pid", baseURL)
+	}
+	logf("guardrails: stopping a leftover sidecar (pid %d) that still holds %s", holder.PID, baseURL)
+	guardrailsStopProcess(holder.PID, false)
+	if waitGuardrailsPortFree(ctx, client, baseURL, guardrailsLeftoverGrace) {
+		return nil
+	}
+	guardrailsStopProcess(holder.PID, true)
+	if waitGuardrailsPortFree(ctx, client, baseURL, time.Second) {
+		return nil
+	}
+	return fmt.Errorf("%s is still held by sidecar pid %d", baseURL, holder.PID)
+}
+
+func waitGuardrailsPortFree(ctx context.Context, client *http.Client, baseURL string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, identified := guardrailsIdentityOf(ctx, client, baseURL); !identified {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// guardrailsStopProcess stops a sidecar this process did not start. It is a
+// variable so a test can observe the pid without signalling a real process.
+var guardrailsStopProcess = stopGuardrailsProcess
+
+// newGuardrailsToken names one sidecar child on the port.
+func newGuardrailsToken() string {
+	buffer := make([]byte, 16)
+	if _, err := rand.Read(buffer); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(buffer)
 }
 
 type guardrailsLogWriter struct {
@@ -1257,7 +1427,7 @@ func (p *proxy) checkGuardrailsInput(ctx context.Context, body []byte, record *r
 		log.Printf("guardrails: request could not be normalised for the input check")
 		if action == guardrailsActionBlock {
 			record.GuardPhase = "input"
-			record.GuardRail = "check unavailable"
+			record.GuardRail = guardRailUnavailable
 			record.GuardUnavailable = true
 		}
 		return
@@ -1270,7 +1440,7 @@ func (p *proxy) checkGuardrailsInput(ctx context.Context, body []byte, record *r
 		log.Printf("guardrails: input check failed: %v", err)
 		if action == guardrailsActionBlock {
 			record.GuardPhase = "input"
-			record.GuardRail = "check unavailable"
+			record.GuardRail = guardRailUnavailable
 			record.GuardUnavailable = true
 		}
 		return
@@ -1308,7 +1478,7 @@ func (p *proxy) checkGuardrailsToolResults(ctx context.Context, body []byte, rec
 		log.Printf("guardrails: request could not be normalised for the tool result check")
 		if action == guardrailsActionBlock {
 			record.GuardPhase = "tool_result"
-			record.GuardRail = "check unavailable"
+			record.GuardRail = guardRailUnavailable
 			record.GuardUnavailable = true
 		}
 		return
@@ -1317,17 +1487,35 @@ func (p *proxy) checkGuardrailsToolResults(ctx context.Context, body []byte, rec
 		return
 	}
 	messages, railTypes := withToolResultInput(toolRun)
+	if len(messages) == 0 {
+		// Nothing linkable and no text: a check of nothing would only fail.
+		return
+	}
 	verdict, err := p.guardrailCheck(ctx, record, model, messages, railTypes)
 	if err != nil {
 		log.Printf("guardrails: tool result check failed: %v", err)
 		if action == guardrailsActionBlock {
 			record.GuardPhase = "tool_result"
-			record.GuardRail = "check unavailable"
+			record.GuardRail = guardRailUnavailable
 			record.GuardUnavailable = true
 		}
 		return
 	}
 	if verdict.Status != "blocked" {
+		return
+	}
+	if guardrailLinkageVerdict(verdict) {
+		// NeMo's linkage validator refuses a result it cannot tie to a call, and
+		// a proxy cannot vouch for the client's call history: the same client
+		// sends a result before its call, replays a turn, or names a call that was
+		// never in the trailing run. Refusing on that verdict turned ordinary
+		// agent turns into guardrail errors, so it is recorded and the request
+		// goes on. The per-tool secret rails and the classifier still decide what
+		// tool output may say.
+		record.GuardPhase = "tool_result"
+		record.GuardRail = guardrailLinkageRail
+		record.GuardLabel = verdict.Label
+		record.GuardObserved = true
 		return
 	}
 	record.GuardPhase = "tool_result"
@@ -1341,6 +1529,25 @@ func (p *proxy) checkGuardrailsToolResults(ctx context.Context, body []byte, rec
 	}
 }
 
+// guardrailLinkageRail names NeMo's tool-result linkage validator in the log.
+const guardrailLinkageRail = "tool result validation"
+
+// guardrailLinkageVerdict reports whether a block came from the linkage
+// validator rather than from a rail with a verdict of its own. The engine
+// reports its own linkage refusal with no rail, so the reason is checked too.
+func guardrailLinkageVerdict(verdict guardrailVerdict) bool {
+	if strings.Contains(strings.ToLower(verdict.Rail), guardrailLinkageRail) {
+		return true
+	}
+	reason := strings.ToLower(verdict.Reason)
+	for _, phrase := range []string{"cannot be linked", "does not correspond to", "duplicate tool result"} {
+		if strings.Contains(reason, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 // withToolResultInput sends the trailing tool output through the input rails
 // alongside the tool-result rails. NeMo has no model-backed flow for the
 // tool-result surface, so tool output reaches the classifier only as a user
@@ -1348,35 +1555,104 @@ func (p *proxy) checkGuardrailsToolResults(ctx context.Context, body []byte, rec
 // Guard when installed — judge the text, while the tool-result rails keep
 // linkage and the per-tool secret patterns.
 func withToolResultInput(toolRun []guardrailMessage) ([]guardrailMessage, []string) {
+	// NeMo requires every tool message to name the call it answers, and a call it
+	// cannot link is refused by its validator — which orr would deliver to the
+	// client as a guardrail block. A result that names no call is paired with the
+	// call it answers by position, and only a result that cannot be paired at all
+	// keeps its text in the input check and loses the linkage rails.
+	toolRun = linkToolResults(toolRun)
+	linked := make([]guardrailMessage, 0, len(toolRun))
+	hasTool := false
+	for _, message := range toolRun {
+		if message.Role == "tool" {
+			if message.ToolCallID == "" {
+				continue
+			}
+			hasTool = true
+		}
+		linked = append(linked, message)
+	}
 	text := guardrailToolResultText(toolRun)
-	if text == "" {
-		return toolRun, []string{"tool_result"}
+	railTypes := make([]string, 0, 2)
+	messages := make([]guardrailMessage, 0, len(linked)+1)
+	if hasTool {
+		railTypes = append(railTypes, "tool_result")
+		messages = append(messages, linked...)
 	}
-	content, err := json.Marshal(text)
-	if err != nil {
-		return toolRun, []string{"tool_result"}
+	if text != "" {
+		if content, err := json.Marshal(text); err == nil {
+			railTypes = append(railTypes, "input")
+			messages = append(messages, guardrailMessage{Role: "user", Content: content})
+		}
 	}
-	messages := append(append([]guardrailMessage{}, toolRun...), guardrailMessage{Role: "user", Content: content})
-	return messages, []string{"tool_result", "input"}
+	return messages, railTypes
+}
+
+// linkToolResults keeps every tool message it sends answerable by a call in the
+// assistant turn above it, and blanks the id of one it cannot tie to a call.
+// NeMo refuses an unlinkable or duplicated result with a block — "tool result
+// cannot be linked to a call" — which reaches the client as a guardrail refusal
+// on an ordinary request, so such a result is dropped from the linkage rails
+// (its text still goes to the input rails) rather than sent.
+func linkToolResults(run []guardrailMessage) []guardrailMessage {
+	linked := append([]guardrailMessage{}, run...)
+	available := map[string]bool{}
+	var order []string
+	for index, message := range linked {
+		if message.Role == "assistant" {
+			available, order = map[string]bool{}, nil
+			var calls []rawToolCall
+			if len(message.ToolCalls) > 0 && json.Unmarshal(message.ToolCalls, &calls) == nil {
+				for _, call := range calls {
+					if call.ID != "" && !available[call.ID] {
+						available[call.ID] = true
+						order = append(order, call.ID)
+					}
+				}
+			}
+			continue
+		}
+		if message.Role != "tool" {
+			continue
+		}
+		if message.ToolCallID != "" {
+			if available[message.ToolCallID] {
+				available[message.ToolCallID] = false
+				continue
+			}
+			linked[index].ToolCallID = ""
+			continue
+		}
+		// Results arrive in call order, which is the only pairing such a client
+		// gives; the next unanswered call is the one this result answers.
+		next := ""
+		for _, id := range order {
+			if available[id] {
+				next = id
+				break
+			}
+		}
+		if next == "" {
+			continue
+		}
+		available[next] = false
+		linked[index].ToolCallID = next
+	}
+	return linked
 }
 
 // guardrailToolResultText renders the trailing run's tool output as one block.
 // Only role "tool" messages are included: the assistant's calls are judged as
 // calls, and repeating their arguments here would present the model's own text
-// as untrusted input. The block is bounded like a verdict sample, because a
-// tool result can be arbitrarily large and the gate runs on every request.
+// as untrusted input. The block is bounded like a check's text, because a tool
+// result can be arbitrarily large and the gate runs on every request.
 func guardrailToolResultText(messages []guardrailMessage) string {
 	var builder strings.Builder
 	for _, message := range messages {
 		if message.Role != "tool" || len(message.Content) == 0 {
 			continue
 		}
-		content := string(message.Content)
-		var unquoted string
-		if err := json.Unmarshal(message.Content, &unquoted); err == nil {
-			content = unquoted
-		}
-		content = strings.TrimSpace(content)
+		content := strings.TrimSpace(guardrailRawText(message.Content))
 		// A file read on Windows often begins with a UTF-8 BOM. The input
 		// rails treat U+FEFF as smuggling, and a leading BOM is metadata, not
 		// text the model should judge; a BOM anywhere else still matches.
@@ -1388,11 +1664,11 @@ func guardrailToolResultText(messages []guardrailMessage) string {
 			builder.WriteString("\n\n")
 		}
 		builder.WriteString(content)
-		if builder.Len() >= guardrailSampleLimit {
+		if builder.Len() >= guardrailCheckTextLimit {
 			break
 		}
 	}
-	return guardrailSample(builder.String())
+	return truncateText(builder.String(), guardrailCheckTextLimit)
 }
 
 func (p *proxy) guardrailCheck(ctx context.Context, record *requestRecord, model string, messages []guardrailMessage, railTypes []string) (guardrailVerdict, error) {
@@ -1494,12 +1770,22 @@ func accountGuardrailCheck(record *requestRecord, elapsed, modelTime time.Durati
 // positive needs, and the file already rotates at 5 MiB.
 const guardrailSampleLimit = 8 << 10
 
+// guardrailCheckTextLimit bounds the text one check sends. It matches the
+// classifier's window, so the rule rails read what the model reads rather than
+// text the model never sees; the stored sample stays shorter than this.
+const guardrailCheckTextLimit = 20 << 10
+
 // guardrailSample returns the text a verdict carries for one check.
 func guardrailSample(text string) string {
-	if len(text) <= guardrailSampleLimit {
+	return truncateText(text, guardrailSampleLimit)
+}
+
+// truncateText cuts text to at most limit bytes without splitting a rune.
+func truncateText(text string, limit int) string {
+	if len(text) <= limit {
 		return text
 	}
-	cut := guardrailSampleLimit
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(text[cut]) {
 		cut--
 	}

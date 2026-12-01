@@ -92,9 +92,6 @@ type streamStage struct {
 	// generating a repetition that would only be thrown away.
 	body io.ReadCloser
 	sink streamSink
-	// onFirst runs when the first upstream bytes arrive, which is how the caller
-	// times the first token without this stage owning a clock.
-	onFirst func()
 	// inspector is nil in off mode and for any response detection cannot align
 	// frames on; such a stage copies the body through unchanged.
 	inspector *loopInspector
@@ -125,13 +122,12 @@ type streamStage struct {
 // on, so everything else — an error page, a non-streaming JSON answer, a
 // pass-through path — gets a stage that copies it unchanged. Off mode builds no
 // inspector at all.
-func newStreamStage(path string, cfg loopConfig, resp *http.Response, sink streamSink, onFirst func()) *streamStage {
+func newStreamStage(path string, cfg loopConfig, resp *http.Response, sink streamSink) *streamStage {
 	s := &streamStage{
 		path:      path,
 		cfg:       cfg,
 		body:      resp.Body,
 		sink:      sink,
-		onFirst:   onFirst,
 		buf:       make([]byte, 32*1024),
 		keepalive: streamKeepaliveInterval,
 	}
@@ -206,10 +202,6 @@ func (s *streamStage) Run() (*loopVerdict, error) {
 // go out. It returns a verdict when the chunk completed a loop, and cut when the
 // stage ended the stream there.
 func (s *streamStage) feed(chunk []byte) (verdict *loopVerdict, cut bool, err error) {
-	if s.onFirst != nil {
-		s.onFirst()
-		s.onFirst = nil
-	}
 	s.tail = appendTail(s.tail, chunk, streamTailBytes)
 	if s.inspector == nil {
 		return nil, false, s.emit(chunk)

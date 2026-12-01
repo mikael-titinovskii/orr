@@ -95,6 +95,7 @@ func normaliseMessages(raw []json.RawMessage) ([]guardrailMessage, bool) {
 			decoded = false
 			continue
 		}
+		message.Role = guardrailRole(message.Role)
 		// OpenAI shape, possibly with content blocks (Anthropic or OpenAI parts).
 		blocks, blocksDecoded := decodeContentBlocks(message.Content)
 		if !blocksDecoded {
@@ -102,7 +103,12 @@ func normaliseMessages(raw []json.RawMessage) ([]guardrailMessage, bool) {
 			continue
 		}
 		if len(blocks) == 0 {
-			msg := guardrailMessage{Role: message.Role, Content: message.Content, ToolCallID: message.ToolCallID}
+			// The check API accepts a string or an array of text parts as message
+			// content, and clients send the other shapes often enough to matter: a
+			// tool result arrives as null, an object, or a lone block. Coercing every
+			// message keeps the request valid instead of failing the call with 422.
+			content := guardrailCheckContent(message.Content)
+			msg := guardrailMessage{Role: message.Role, Content: content, ToolCallID: message.ToolCallID}
 			if calls := encodeToolCalls(message.ToolCalls); len(calls) > 0 {
 				msg.ToolCalls = calls
 			}
@@ -132,12 +138,9 @@ func normaliseMessages(raw []json.RawMessage) ([]guardrailMessage, bool) {
 				if len(content) == 0 {
 					content = block.Output
 				}
-				if len(content) == 0 {
-					content = []byte(`""`)
-				}
 				messages = append(messages, guardrailMessage{
 					Role:       "tool",
-					Content:    content,
+					Content:    guardrailCheckContent(content),
 					ToolCallID: firstNonEmpty(block.ToolUseID, block.CallID),
 				})
 			}
@@ -191,11 +194,7 @@ func normaliseResponsesInput(raw json.RawMessage) ([]guardrailMessage, bool) {
 		}
 		switch entry.Type {
 		case "function_call_output":
-			content := entry.Output
-			if len(content) == 0 {
-				content = []byte(`""`)
-			}
-			messages = append(messages, guardrailMessage{Role: "tool", Content: content, ToolCallID: entry.CallID})
+			messages = append(messages, guardrailMessage{Role: "tool", Content: guardrailCheckContent(entry.Output), ToolCallID: entry.CallID})
 		case "function_call":
 			call := rawToolCall{ID: entry.CallID, Type: "function"}
 			call.Function.Name = entry.Name
@@ -223,9 +222,9 @@ func normaliseResponsesInput(raw json.RawMessage) ([]guardrailMessage, bool) {
 			}
 			if text.Len() > 0 {
 				encoded, _ := json.Marshal(text.String())
-				messages = append(messages, guardrailMessage{Role: firstNonEmpty(entry.Role, "user"), Content: encoded})
+				messages = append(messages, guardrailMessage{Role: guardrailRole(firstNonEmpty(entry.Role, "user")), Content: encoded})
 			} else if len(content) > 0 {
-				messages = append(messages, guardrailMessage{Role: firstNonEmpty(entry.Role, "user"), Content: content})
+				messages = append(messages, guardrailMessage{Role: guardrailRole(firstNonEmpty(entry.Role, "user")), Content: guardrailCheckContent(content)})
 			}
 		}
 	}
@@ -245,6 +244,75 @@ func decodeContentBlocks(content json.RawMessage) ([]rawContentBlock, bool) {
 		return nil, false
 	}
 	return blocks, true
+}
+
+// guardrailRole keeps a role the check API accepts. It takes 'developer',
+// 'system', 'user', 'assistant', 'tool', and 'function', but 'function' also
+// demands a name, and any other role is a 422 — which orr reported as an
+// unavailable check, failing every request of a client that uses one. The
+// legacy function role is tool output with no call to link it to, so it is
+// judged as user text; an unknown role is judged the same way.
+func guardrailRole(role string) string {
+	switch role {
+	case "developer", "system", "user", "assistant", "tool":
+		return role
+	}
+	return "user"
+}
+
+// guardrailCheckContent renders a message's content as the single string the
+// check API accepts. Clients send it as a string, an array of content blocks, a
+// lone block, an object, or null, and NeMo answers 422 for anything that is
+// neither a string nor an array of text parts — which orr reported as an
+// unavailable check and failed the whole client request with 503. An image or
+// another non-text block has no text to judge, so its kind is named in the text
+// instead of the payload keeping a shape the API rejects.
+func guardrailCheckContent(raw json.RawMessage) json.RawMessage {
+	encoded, err := json.Marshal(guardrailRawText(raw))
+	if err != nil {
+		return []byte(`""`)
+	}
+	return encoded
+}
+
+// guardrailRawText reads the text a message carries, in every shape the
+// supported clients send: a JSON string, a list of content blocks, a lone
+// block, or an object whose text sits under "text".
+func guardrailRawText(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	blocks, ok := decodeContentBlocks(raw)
+	if !ok {
+		// A body that is not valid JSON is still the text the rails should read:
+		// the client asked the model to consume it.
+		return trimmed
+	}
+	if len(blocks) == 0 {
+		// A lone block rather than a list, or an object the block decoder does
+		// not read; either way the raw text is what the check should see.
+		var block rawContentBlock
+		if err := json.Unmarshal(raw, &block); err == nil && block.Text != "" {
+			return block.Text
+		}
+		return trimmed
+	}
+	var builder strings.Builder
+	for _, block := range blocks {
+		if block.Text != "" {
+			builder.WriteString(block.Text)
+			continue
+		}
+		if block.Type != "" {
+			builder.WriteString("[" + block.Type + "]")
+		}
+	}
+	return builder.String()
 }
 
 func encodeToolCalls(calls []rawToolCall) json.RawMessage {

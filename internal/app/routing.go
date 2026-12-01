@@ -1682,8 +1682,9 @@ func (r *routingState) applyProviderTestResultsAtRevision(model string, results 
 
 // providerDeal is one provider priced and timed against the reference request.
 // score is the cost-delay product multiplied by a bounded quality adjustment.
-// Lower is a better deal. Published GPQA, Tau, tool and JSON metrics can justify
-// a modest premium without allowing quality to bypass health or latency tiers.
+// Lower is a better deal. Published GPQA, tool-call schema fuzz, tool and JSON
+// metrics can justify a modest premium without allowing quality to bypass
+// health or latency tiers.
 type providerDeal struct {
 	result   providerTestResult
 	cost     float64

@@ -27,3 +27,13 @@ func killGuardrailsChild(cmd *exec.Cmd) {
 	}
 	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 }
+
+// stopGuardrailsProcess stops a sidecar this process did not start — a leftover
+// from an earlier run that still holds the port.
+func stopGuardrailsProcess(pid int, force bool) {
+	args := []string{"/T", "/PID", strconv.Itoa(pid)}
+	if force {
+		args = []string{"/T", "/F", "/PID", strconv.Itoa(pid)}
+	}
+	_ = exec.Command("taskkill", args...).Run()
+}

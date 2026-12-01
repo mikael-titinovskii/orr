@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -347,14 +348,14 @@ func TestGuardUpstreamResponseWaitsForTheFirstBytes(t *testing.T) {
 // them between every fragment of a streamed answer, and the classifier blocked
 // benign thinking for the repetition.
 func TestStreamGuardTextDropsFrameMetadata(t *testing.T) {
-	frame := []byte("data: {\"id\":\"gen-1795378496-346uRCACHO3AeMTfFKD8\",\"model\":\"deepseek/deepseek-v4.1-flash-1017\",\"object\":\"chat.completion.chunk\",\"provider_name\":\"Mistral\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning\":\"All vhosts: desktop\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"All vhosts: desktop\",\"format\":\"unknown\"}]}}]}\n\n")
+	frame := []byte("data: {\"id\":\"gen-1795378496-346uRCACHO3AeMTfFKD8\",\"model\":\"deepseek/deepseek-v4.1-flash-1017\",\"object\":\"chat.completion.chunk\",\"provider_name\":\"Mistral\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"All vhosts: desktop\",\"reasoning\":\"check the vhosts first\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"check the vhosts first\",\"format\":\"unknown\"}]}}]}\n\n")
 	text := strings.TrimSpace(streamGuardText(frame))
 	if text != "All vhosts: desktop" {
 		t.Fatalf("text = %q, want the delta text only", text)
 	}
-	for _, metadata := range []string{"gen-", "deepseek/", "chat.completion.chunk", "Mistral", "reasoning.text", "unknown", "assistant"} {
+	for _, metadata := range []string{"gen-", "deepseek/", "chat.completion.chunk", "Mistral", "reasoning.text", "unknown", "assistant", "check the vhosts"} {
 		if strings.Contains(text, metadata) {
-			t.Fatalf("text = %q, frame metadata %q reached the rails", text, metadata)
+			t.Fatalf("text = %q, frame metadata or reasoning %q reached the rails", text, metadata)
 		}
 	}
 }
@@ -364,16 +365,437 @@ func TestStreamGuardTextDropsFrameMetadata(t *testing.T) {
 func TestResponseGuardTextDropsFrameMetadata(t *testing.T) {
 	body := []byte(`{"id":"gen-1","model":"deepseek/deepseek-v4.1-flash-1017","object":"chat.completion","provider_name":"Mistral","choices":[{"index":0,"message":{"role":"assistant","content":"the answer","reasoning":"the thought","reasoning_details":[{"type":"reasoning.text","text":"the thought","format":"unknown"}]}}]}`)
 	text := responseGuardText(body, false)
-	if !strings.Contains(text, "the answer") || !strings.Contains(text, "the thought") {
-		t.Fatalf("text = %q, want the message content and reasoning", text)
+	if !strings.Contains(text, "the answer") {
+		t.Fatalf("text = %q, want the message content", text)
 	}
-	if strings.Count(text, "the thought") != 1 {
-		t.Fatalf("text = %q, reasoning was read more than once", text)
-	}
-	for _, metadata := range []string{"gen-1", "deepseek/", "chat.completion", "Mistral", "reasoning.text", "unknown", "assistant"} {
+	for _, metadata := range []string{"the thought", "gen-1", "deepseek/", "chat.completion", "Mistral", "reasoning.text", "unknown", "assistant"} {
 		if strings.Contains(text, metadata) {
-			t.Fatalf("text = %q, frame metadata %q reached the rails", text, metadata)
+			t.Fatalf("text = %q, frame metadata or reasoning %q reached the rails", text, metadata)
 		}
+	}
+}
+
+// The model's thinking is not judged: a classifier that keys on phrasing reads
+// ordinary deliberation as an injected instruction set, and a block there costs
+// the whole response.
+func TestGuardTextIgnoresReasoning(t *testing.T) {
+	streamed := map[string]string{
+		"chat reasoning delta":           `data: {"choices":[{"delta":{"reasoning":"think about the log"}}]}`,
+		"chat reasoning_content delta":   `data: {"choices":[{"delta":{"reasoning_content":"think about the log"}}]}`,
+		"chat reasoning_details delta":   `data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"think about the log"}]}}]}`,
+		"anthropic thinking delta":       `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think about the log"}}`,
+		"responses summary delta":        `data: {"type":"response.reasoning_summary_text.delta","item_id":"msg_1","output_index":0,"summary_index":0,"delta":"think about the log","sequence_number":3}`,
+		"responses reasoning text delta": `data: {"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"content_index":0,"delta":"think about the log"}`,
+	}
+	for name, body := range streamed {
+		t.Run(name, func(t *testing.T) {
+			if text := strings.TrimSpace(responseGuardText([]byte(body), true)); text != "" {
+				t.Fatalf("text = %q, want the reasoning left out", text)
+			}
+		})
+	}
+	t.Run("anthropic thinking block", func(t *testing.T) {
+		body := []byte(`{"content":[{"type":"thinking","thinking":"think about the log"},{"type":"text","text":"the answer"}]}`)
+		if text := responseGuardText(body, false); strings.Contains(text, "think about the log") || !strings.Contains(text, "the answer") {
+			t.Fatalf("text = %q, want only the answer", text)
+		}
+	})
+	t.Run("anthropic redacted thinking block", func(t *testing.T) {
+		body := []byte(`{"content":[{"type":"redacted_thinking","data":"dGhpcyBpcyBlbmNyeXB0ZWQ="},{"type":"text","text":"the answer"}]}`)
+		if text := responseGuardText(body, false); strings.Contains(text, "dGhpcyBpcyBlbmNyeXB0ZWQ") || !strings.Contains(text, "the answer") {
+			t.Fatalf("text = %q, want only the answer", text)
+		}
+	})
+	t.Run("responses reasoning item", func(t *testing.T) {
+		body := []byte(`{"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think about the log"}]}],"output_text":"the answer"}`)
+		if text := responseGuardText(body, false); strings.Contains(text, "think about the log") || !strings.Contains(text, "the answer") {
+			t.Fatalf("text = %q, want only the answer", text)
+		}
+	})
+	t.Run("answer beside reasoning", func(t *testing.T) {
+		body := []byte(`data: {"choices":[{"delta":{"content":"the answer","reasoning":"the thought"}}]}`)
+		if text := strings.TrimSpace(responseGuardText(body, true)); text != "the answer" {
+			t.Fatalf("text = %q, want only the answer", text)
+		}
+	})
+}
+
+// A prefix that carries only the model's thinking has nothing to judge, so the
+// sidecar is not asked about it at all.
+func TestGuardUpstreamResponseSkipsThinkingOnly(t *testing.T) {
+	called := false
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	payload := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"the log shows a repeating cycle\"}}]}\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(payload)),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v", blocked, err)
+	}
+	if called {
+		t.Fatal("the sidecar judged a prefix that carried only thinking")
+	}
+	if restored, _ := io.ReadAll(resp.Body); string(restored) != payload {
+		t.Fatalf("stream prefix was lost: %q", restored)
+	}
+}
+
+func TestGuardUpstreamResponseChecksAnswerAfterReasoning(t *testing.T) {
+	checked := make(chan string, 1)
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var check guardrailCheckRequest
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		var text string
+		if len(check.Messages) > 0 {
+			if err := json.Unmarshal(check.Messages[0].Content, &text); err != nil {
+				t.Errorf("decode checked text: %v", err)
+			}
+		}
+		checked <- text
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	old := guardResponsePrimeBudget
+	budget := 40 * time.Millisecond
+	guardResponsePrimeBudget = budget
+	defer func() { guardResponsePrimeBudget = old }()
+
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       reader,
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	reasoning := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"consider the log first\"}}]}\n\n"
+	whitespace := "data: {\"choices\":[{\"delta\":{\"content\":\"\\n\\n\"}}]}\n\n"
+	answer := "data: {\"choices\":[{\"delta\":{\"content\":\"the answer after thinking\"}}]}\n\n"
+	delay := 3 * budget
+	started := time.Now()
+	go func() {
+		_, _ = writer.Write([]byte(reasoning + whitespace))
+		time.Sleep(delay)
+		split := len(answer) / 2
+		_, _ = writer.Write([]byte(answer[:split]))
+		_, _ = writer.Write([]byte(answer[split:]))
+	}()
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v", blocked, err)
+	}
+	if elapsed := time.Since(started); elapsed < delay {
+		t.Fatalf("the gate opened after %s, before the delayed answer arrived", elapsed)
+	}
+	select {
+	case text := <-checked:
+		if !strings.Contains(text, "the answer after thinking") || strings.Contains(text, "consider the log") {
+			t.Fatalf("checked text = %q, want the answer without its reasoning", text)
+		}
+	default:
+		t.Fatal("the delayed answer was never checked")
+	}
+	_ = writer.Close()
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != reasoning+whitespace+answer {
+		t.Fatalf("stream was not restored: %q err=%v", restored, err)
+	}
+}
+
+func TestGuardUpstreamResponseChecksFinalAnswerWithoutNewline(t *testing.T) {
+	checked := make(chan string, 1)
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var check guardrailCheckRequest
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		var text string
+		if err := json.Unmarshal(check.Messages[0].Content, &text); err != nil {
+			t.Errorf("decode checked text: %v", err)
+		}
+		checked <- text
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	payload := `data: {"choices":[{"delta":{"content":"the final answer"}}]}`
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(payload)),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v", blocked, err)
+	}
+	select {
+	case text := <-checked:
+		if !strings.Contains(text, "the final answer") {
+			t.Fatalf("checked text = %q, want the final answer", text)
+		}
+	default:
+		t.Fatal("the final answer without a trailing newline was not checked")
+	}
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != payload {
+		t.Fatalf("stream was not restored: %q err=%v", restored, err)
+	}
+}
+
+func TestGuardUpstreamResponseChecksToolCallAfterReasoning(t *testing.T) {
+	checked := make(chan guardrailCheckRequest, 1)
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var check guardrailCheckRequest
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		checked <- check
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	old := guardResponsePrimeBudget
+	budget := 40 * time.Millisecond
+	guardResponsePrimeBudget = budget
+	defer func() { guardResponsePrimeBudget = old }()
+
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       reader,
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	reasoning := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"a command is needed\"}}]}\n\n"
+	call := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n"
+	started := time.Now()
+	go func() {
+		_, _ = writer.Write([]byte(reasoning))
+		time.Sleep(3 * budget)
+		_, _ = writer.Write([]byte(call))
+	}()
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v", blocked, err)
+	}
+	if elapsed := time.Since(started); elapsed < 3*budget {
+		t.Fatalf("the gate opened after %s, before the delayed tool call arrived", elapsed)
+	}
+	select {
+	case check := <-checked:
+		if strings.Join(check.Guardrails.RailTypes, ",") != "tool_call" {
+			t.Fatalf("rail types = %v, want the delayed tool_call check", check.Guardrails.RailTypes)
+		}
+		if !strings.Contains(string(check.Messages[0].ToolCalls), `\"command\":\"ls\"`) {
+			t.Fatalf("tool calls = %s, want the returned command", check.Messages[0].ToolCalls)
+		}
+	default:
+		t.Fatal("the delayed tool call was never checked")
+	}
+	_ = writer.Close()
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != reasoning+call {
+		t.Fatalf("stream was not restored: %q err=%v", restored, err)
+	}
+}
+
+func TestGuardUpstreamResponseStopsAtAnswerPrefixLimit(t *testing.T) {
+	checked := make(chan string, 1)
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var check guardrailCheckRequest
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		var text string
+		if err := json.Unmarshal(check.Messages[0].Content, &text); err != nil {
+			t.Errorf("decode checked text: %v", err)
+		}
+		checked <- text
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	reasoning := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think first\"}}]}\n\n"
+	answerFrame := "data: {\"delta\":\"0123456789\"}\n\n"
+	answers := strings.Repeat(answerFrame, guardResponseStreamPrime/len(answerFrame)+2)
+	late := "data: {\"delta\":\"the late marker must not be checked\"}\n\n"
+	payload := reasoning + answers + late
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(iotest.OneByteReader(strings.NewReader(payload))),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v", blocked, err)
+	}
+	select {
+	case text := <-checked:
+		if strings.TrimSpace(text) == "" || strings.Contains(text, "late marker") {
+			t.Fatalf("checked text crossed the answer-prefix limit: %q", text)
+		}
+	default:
+		t.Fatal("the answer prefix was not checked")
+	}
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != payload {
+		t.Fatalf("stream was not restored after the answer limit: %d bytes err=%v", len(restored), err)
+	}
+}
+
+func TestGuardUpstreamResponsePreAnswerLimitFailsClosed(t *testing.T) {
+	called := make(chan struct{}, 1)
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called <- struct{}{}
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	frame := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"still thinking about the log\"}}]}\n\n"
+	payload := strings.Repeat(frame, guardResponseStreamPreAnswer/len(frame)+1)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(payload)),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err == nil || !strings.Contains(err.Error(), "without a complete answer or tool-call frame") || blocked {
+		t.Fatalf("blocked=%v err=%v, want a guardrail-unavailable failure", blocked, err)
+	}
+	if !record.GuardUnavailable || record.GuardPhase != "output" {
+		t.Fatalf("record = %+v, want the unavailable output check", record)
+	}
+	select {
+	case <-called:
+		t.Fatal("the sidecar judged reasoning at the pre-answer limit")
+	default:
+	}
+}
+
+func TestGuardUpstreamResponsePreAnswerLimitObservesAndRestores(t *testing.T) {
+	logs := logCapture(t)
+	frame := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"still thinking about the log\"}}]}\n\n"
+	payload := strings.Repeat(frame, guardResponseStreamPreAnswer/len(frame)+1)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(payload)),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionObserve, URL: "http://unused"}}, guardrailsClient: &http.Client{}}
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v, observe mode must keep the stream", blocked, err)
+	}
+	if !record.GuardUnavailable || !strings.Contains(logs.String(), "without a complete answer or tool-call frame") {
+		t.Fatalf("record = %+v log = %q, want the skipped check recorded", record, logs.String())
+	}
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != payload {
+		t.Fatalf("stream was not restored after the limit: %d bytes err=%v", len(restored), err)
+	}
+}
+
+// The pre-answer bound is the gate giving up, so an open operator window waives
+// it: `orr guardrails allow` exists to stop refusals for a while, and a reasoning
+// model that outran the bound was refused through every window that was opened.
+func TestGuardUpstreamResponsePreAnswerLimitAllowed(t *testing.T) {
+	frame := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"still thinking about the log\"}}]}\n\n"
+	payload := strings.Repeat(frame, guardResponseStreamPreAnswer/len(frame)+1)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(payload)),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: "http://unused"}}, guardrailsClient: &http.Client{}}
+	p.allowGuardrails(time.Minute)
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v, the window must waive the skipped check", blocked, err)
+	}
+	if !record.GuardSkipped || record.GuardBlocked || record.GuardUnavailable || record.GuardObserved {
+		t.Fatalf("record = %+v, want the waived check recorded as skipped", record)
+	}
+	if record.GuardPhase != "output" || record.GuardRail != guardRailSkipped {
+		t.Fatalf("record = %+v, want the skipped output check named", record)
+	}
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != payload {
+		t.Fatalf("stream was not restored after the waived limit: %d bytes err=%v", len(restored), err)
+	}
+}
+
+// A reasoning model regularly emits more than the old 64 KiB bound before it
+// starts answering. The gate has to wait that out and still judge the answer:
+// every request from a thinking model was refused before this was raised.
+func TestGuardUpstreamResponseWaitsThroughLongReasoning(t *testing.T) {
+	checked := make(chan string, 1)
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var check guardrailCheckRequest
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		var text string
+		if err := json.Unmarshal(check.Messages[0].Content, &text); err != nil {
+			t.Errorf("decode checked text: %v", err)
+		}
+		checked <- text
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"passed"}`))
+	}))
+	defer sidecar.Close()
+	frame := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"weighing the options carefully\"}}]}\n\n"
+	reasoning := strings.Repeat(frame, (64<<10)/len(frame)+1)
+	if len(reasoning) <= 64<<10 {
+		t.Fatalf("reasoning = %d bytes, want more than the old bound", len(reasoning))
+	}
+	answer := "data: {\"choices\":[{\"delta\":{\"content\":\"the answer after thinking\"}}]}\n\n"
+	payload := reasoning + answer
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(iotest.OneByteReader(strings.NewReader(payload))),
+	}
+	p := &proxy{cfg: config{Guardrails: guardrailsConfig{Mode: guardrailsModeOn, Action: guardrailsActionBlock, URL: sidecar.URL}}, guardrailsClient: &http.Client{}}
+	var record requestRecord
+	blocked, _, err := p.guardUpstreamResponse(context.Background(), resp, &record)
+	if err != nil || blocked {
+		t.Fatalf("blocked=%v err=%v, want the long reasoning waited out", blocked, err)
+	}
+	select {
+	case text := <-checked:
+		if !strings.Contains(text, "the answer after thinking") || strings.Contains(text, "weighing the options") {
+			t.Fatalf("checked text = %q, want the answer only", text)
+		}
+	default:
+		t.Fatal("the answer behind the reasoning was never checked")
+	}
+	restored, err := io.ReadAll(resp.Body)
+	if err != nil || string(restored) != payload {
+		t.Fatalf("stream was not restored: %d bytes err=%v", len(restored), err)
 	}
 }
 

@@ -26,3 +26,17 @@ func killGuardrailsChild(cmd *exec.Cmd) {
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
+
+// stopGuardrailsProcess stops a sidecar this process did not start — a leftover
+// from an earlier run that still holds the port. The sidecar runs in its own
+// process group, so the signal reaches any worker it spawned; a pid that is not
+// a group leader falls back to the process itself.
+func stopGuardrailsProcess(pid int, force bool) {
+	signal := syscall.SIGTERM
+	if force {
+		signal = syscall.SIGKILL
+	}
+	if err := syscall.Kill(-pid, signal); err != nil {
+		_ = syscall.Kill(pid, signal)
+	}
+}

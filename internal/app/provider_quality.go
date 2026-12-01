@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,7 +35,7 @@ func providerQualityMultiplier(quality providerQuality) float64 {
 		errorRate bool
 	}{
 		{quality.GPQA, 1, false},
-		{quality.Tau, 1, false},
+		{quality.Fuzz, 1, false},
 		{quality.ToolError, 100, true},
 		{quality.StructuredError, 100, true},
 	} {
@@ -111,7 +112,7 @@ func (r *routingState) invalidateProviderQuality(model string) {
 // Benchmark scores are fractions; chart error rates are already percentages.
 type providerQuality struct {
 	GPQA            *float64
-	Tau             *float64
+	Fuzz            *float64
 	ToolError       *float64
 	StructuredError *float64
 }
@@ -248,11 +249,13 @@ func mergeProviderQuality(model string, endpoints []qualityEndpoint, scores []qu
 			if score.EndpointID != ep.ID || !validQualityValue(score.Score, 1) {
 				continue
 			}
-			switch score.Type {
-			case "gpqa_diamond":
+			// OpenRouter renames these benchmarks between releases, so match the
+			// family rather than one exact type string.
+			switch {
+			case strings.HasPrefix(score.Type, "gpqa_diamond"):
 				quality.GPQA = score.Score
-			case "tau_bench_verified_airline":
-				quality.Tau = score.Score
+			case strings.HasPrefix(score.Type, "toolcall_schema_fuzz"):
+				quality.Fuzz = score.Score
 			}
 		}
 		result[ep.Tag] = quality
@@ -287,15 +290,15 @@ func averageQualityChart(points []qualityChartPoint, id string) *float64 {
 // scores use the same higher-is-better direction as throughput; error intensity
 // increases with the rate and excludes zeroes, which are displayed blank.
 func applyProviderQualityScores(providers []string, qualities map[string]providerQuality, scores map[string]providerScores) {
-	gpqa, tau := make(map[string]float64), make(map[string]float64)
+	gpqa, fuzz := make(map[string]float64), make(map[string]float64)
 	tools, structured := make(map[string]float64), make(map[string]float64)
 	for _, provider := range providers {
 		quality := qualities[provider]
 		if validQualityValue(quality.GPQA, 1) {
 			gpqa[provider] = *quality.GPQA
 		}
-		if validQualityValue(quality.Tau, 1) {
-			tau[provider] = *quality.Tau
+		if validQualityValue(quality.Fuzz, 1) {
+			fuzz[provider] = *quality.Fuzz
 		}
 		if validQualityValue(quality.ToolError, 100) && *quality.ToolError > 0 {
 			tools[provider] = *quality.ToolError
@@ -305,18 +308,18 @@ func applyProviderQualityScores(providers []string, qualities map[string]provide
 		}
 	}
 	gpqaLow, gpqaHigh := robustBounds(gpqa)
-	tauLow, tauHigh := robustBounds(tau)
+	fuzzLow, fuzzHigh := robustBounds(fuzz)
 	toolLow, toolHigh := robustBounds(tools)
 	jsonLow, jsonHigh := robustBounds(structured)
 	for _, provider := range providers {
 		s := scores[provider]
-		s.gpqa, s.tau = noScore, noScore
+		s.gpqa, s.fuzz = noScore, noScore
 		s.orToolError, s.orJSONError = noScore, noScore
 		if value, ok := gpqa[provider]; ok {
 			s.gpqa = scoreFor(value, gpqaHigh, gpqaLow)
 		}
-		if value, ok := tau[provider]; ok {
-			s.tau = scoreFor(value, tauHigh, tauLow)
+		if value, ok := fuzz[provider]; ok {
+			s.fuzz = scoreFor(value, fuzzHigh, fuzzLow)
 		}
 		if value, ok := tools[provider]; ok {
 			s.orToolError = errorRateScore(value, toolLow, toolHigh)
@@ -394,5 +397,5 @@ func providerQualityCells(quality providerQuality) []string {
 		}
 		return fmt.Sprintf("%.2f%%", *value)
 	}
-	return []string{benchmark(quality.GPQA), benchmark(quality.Tau), errorRate(quality.ToolError), errorRate(quality.StructuredError)}
+	return []string{benchmark(quality.GPQA), benchmark(quality.Fuzz), errorRate(quality.ToolError), errorRate(quality.StructuredError)}
 }

@@ -232,12 +232,13 @@ api.app.add_middleware(ClassifierTimingMiddleware)
 # long message cost unbounded CPU: 512-token windows at ~75 ms each on the
 # machines measured here, so a 120 KB paste took 6.6 s. The sidecar runs one
 # rails worker, so that check holds every check behind it past the proxy's 2 s
-# budget. The model therefore reads a bounded text of 8 KiB — the first and last
-# 4 KiB, because whoever writes the message controls the padding and an
-# instruction is appended as often as prefixed. The deterministic rails are
-# separate flows and still read the whole text; a cut is logged so that the part
-# the model never saw is visible rather than implied.
-CLASSIFIER_TEXT_LIMIT = 8 << 10
+# budget. The model therefore reads a bounded text of 20 KiB — the first and last
+# 10 KiB, because whoever writes the message controls the padding and an
+# instruction is appended as often as prefixed. That measured ~0.8 s, which
+# leaves the rest of the budget for the checks queued behind it. The
+# deterministic rails are separate flows and still read the whole text; a cut is
+# logged so that the part the model never saw is visible rather than implied.
+CLASSIFIER_TEXT_LIMIT = 20 << 10
 CLASSIFIER_EDGE_LIMIT = CLASSIFIER_TEXT_LIMIT // 2
 
 
@@ -326,6 +327,19 @@ def warm_classifiers():
 
 
 warm_classifiers()
+
+
+@api.app.get("/orr/identity")
+def orr_identity():
+    """Say which process serves this port.
+
+    A supervisor that starts this file cannot tell its own child from a leftover
+    of an earlier run by asking /healthz: both answer it. orr generates the token
+    per child, so a listener that reports a different one is that leftover, and
+    stopping it is safe.
+    """
+    return {"pid": os.getpid(), "token": os.environ.get("ORR_GUARDRAILS_TOKEN", "")}
+
 
 uvicorn.run(
     api.app,

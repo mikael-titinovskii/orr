@@ -74,7 +74,7 @@ func streamStageFor(path string, cfg loopConfig, contentType string, body io.Rea
 		Header:     http.Header{"Content-Type": {contentType}},
 		Body:       body,
 	}
-	return newStreamStage(path, cfg, resp, recorder, nil), recorder
+	return newStreamStage(path, cfg, resp, recorder), recorder
 }
 
 // streamChunks is a body served the way the proxy's read buffer serves it:
@@ -492,7 +492,7 @@ func TestStreamStageRecoverKeepsTheClientAliveDuringTheContinuation(t *testing.T
 		Header:     http.Header{"Content-Type": {"text/event-stream"}},
 		Body:       &streamBody{chunks: streamChunks(streamStrings(chunks), 512)},
 	}
-	stage := newStreamStage("/v1/chat/completions", streamConfig(loopModeRecover), resp, sink, nil)
+	stage := newStreamStage("/v1/chat/completions", streamConfig(loopModeRecover), resp, sink)
 	stage.keepalive = time.Millisecond
 	// The continuation answers only once the client has been told the stream is
 	// alive, so this proves the comment goes out while the request is in flight
